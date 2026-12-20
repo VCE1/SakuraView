@@ -19,4 +19,6 @@ danbooru / yande.re / zerochan / booru / 爬虫 / 客户端 / 图库浏览器 / 
 
 ## 开源协议
 
-基于 [MIT License](LICENSE) 开源。
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
+基于 [MIT + NO CLAUDE License (`MITNC-1.0` / `LicenseRef-MITNC-1.0`)](LICENSE) 发布（上游协议：[the-shop/mitnc](https://github.com/the-shop/mitnc)）。
