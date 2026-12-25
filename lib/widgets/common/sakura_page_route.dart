@@ -36,10 +36,7 @@ class SakuraEntranceTransition extends StatelessWidget {
   }
 }
 
-/// Custom route modeled after pixes's `AppPageRoute`:
-/// - Uses `PredictiveBackPageTransitionsBuilder` on Android for native gesture back feel
-/// - Uses smooth Drill-In (`ScaleTransition` + `FadeTransition`) on Windows/Desktop
-/// - Caches built content (`preventRebuild: true`) so transition animations don't re-trigger widget builds
+/// Keep desktop transitions brief and preserve platform back gestures on mobile.
 class SakuraPageRoute<T> extends PageRoute<T> {
   final WidgetBuilder builder;
   final bool preventRebuild;
@@ -67,10 +64,12 @@ class SakuraPageRoute<T> extends PageRoute<T> {
   bool get maintainState => true;
 
   @override
-  Duration get transitionDuration => const Duration(milliseconds: 220);
+  Duration get transitionDuration =>
+      Duration(milliseconds: Platform.isWindows ? 135 : 220);
 
   @override
-  Duration get reverseTransitionDuration => const Duration(milliseconds: 180);
+  Duration get reverseTransitionDuration =>
+      Duration(milliseconds: Platform.isWindows ? 110 : 180);
 
   @override
   Widget buildPage(
@@ -78,9 +77,8 @@ class SakuraPageRoute<T> extends PageRoute<T> {
     Animation<double> animation,
     Animation<double> secondaryAnimation,
   ) {
-    final Widget result = preventRebuild
-        ? (_cachedChild ??= builder(context))
-        : builder(context);
+    final Widget result =
+        preventRebuild ? (_cachedChild ??= builder(context)) : builder(context);
     return Semantics(
       scopesRoute: true,
       explicitChildNodes: true,
@@ -149,12 +147,6 @@ class SakuraPageRoute<T> extends PageRoute<T> {
       curve: Curves.easeOutCubic,
       reverseCurve: Curves.easeInCubic,
     );
-    return FadeTransition(
-      opacity: curved,
-      child: ScaleTransition(
-        scale: Tween<double>(begin: 0.96, end: 1.0).animate(curved),
-        child: child,
-      ),
-    );
+    return FadeTransition(opacity: curved, child: child);
   }
 }

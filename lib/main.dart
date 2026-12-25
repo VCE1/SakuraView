@@ -38,10 +38,13 @@ void main() async {
 
   if (Platform.isWindows) {
     doWhenWindowReady(() {
-      const initialSize = Size(1240, 820);
-      appWindow.minSize = const Size(760, 540);
-      appWindow.size = initialSize;
+      final display =
+          WidgetsBinding.instance.platformDispatcher.implicitView?.display;
+      final logicalScreen =
+          display == null ? Size.zero : display.size / display.devicePixelRatio;
+      appWindow.minSize = WindowImageGridPage.minimumSize;
       appWindow.alignment = Alignment.center;
+      appWindow.size = WindowImageGridPage.initialSize(logicalScreen);
       appWindow.title = 'SakuraView';
       appWindow.show();
     });

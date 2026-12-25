@@ -7,38 +7,13 @@ import 'package:vce1_sakuraview/widgets/common/sakura_animated_image.dart';
 int computeGridTileCacheWidth(
   BuildContext context, {
   required int columns,
+  double? tileWidth,
 }) {
-  final media = MediaQuery.of(context);
-  final logicalTileWidth = media.size.width / (columns > 0 ? columns : 2);
-  return (logicalTileWidth * media.devicePixelRatio).round().clamp(180, 900);
-}
-
-/// 后台静默预加载后续缩略图，受设置中的「预加载图片」开关控制。
-void prefetchPostThumbnails(
-  BuildContext context,
-  List<Map<String, dynamic>> posts, {
-  required int cacheWidth,
-  int maxItems = 12,
-}) {
-  final settings = SettingsProvider.maybeOf(context, listen: false);
-  if (settings != null && !settings.preloadImages) {
-    return;
-  }
-  final target = posts.take(maxItems).toList();
-  for (final post in target) {
-    final url =
-        (post['preview_url'] as String?) ?? (post['sample_url'] as String?) ?? '';
-    if (url.isEmpty || SourceUrlResolver.isVideoMedia(url: url)) {
-      continue;
-    }
-    final site = (post['site'] ?? post['site_id'])?.toString();
-    final provider = ResizeImage.resizeIfNeeded(
-      cacheWidth,
-      null,
-      createSiteImageProvider(url, siteId: site),
-    );
-    precacheImage(provider, context).catchError((_) {});
-  }
+  final logical =
+      tileWidth ?? MediaQuery.sizeOf(context).width / columns.clamp(1, 100);
+  final physical = logical * MediaQuery.devicePixelRatioOf(context);
+  // Avoid decoding every intermediate width during a live window resize.
+  return ((physical / 32).ceil() * 32).clamp(160, 896);
 }
 
 /// 首页、搜索页与桌面端复用的统一作品瀑布流卡片。
@@ -46,6 +21,7 @@ class SakuraPostCard extends StatefulWidget {
   final Map<String, dynamic> item;
   final int cacheWidth;
   final VoidCallback onTap;
+  final VoidCallback? onPreview;
   final bool? showGroupBadgeOverride;
   final bool? showR18BadgeOverride;
 
@@ -54,6 +30,7 @@ class SakuraPostCard extends StatefulWidget {
     required this.item,
     required this.cacheWidth,
     required this.onTap,
+    this.onPreview,
     this.showGroupBadgeOverride,
     this.showR18BadgeOverride,
   });
@@ -64,6 +41,7 @@ class SakuraPostCard extends StatefulWidget {
 
 class _SakuraPostCardState extends State<SakuraPostCard> {
   bool _isHovered = false;
+  bool _focused = false;
 
   @override
   Widget build(BuildContext context) {
@@ -89,14 +67,14 @@ class _SakuraPostCardState extends State<SakuraPostCard> {
 
     final String imageUrl =
         item['preview_url'] as String? ?? item['sample_url'] as String? ?? '';
-    final String site =
-        (item['site'] ?? item['site_id'])?.toString() ?? 'post';
+    final String site = (item['site'] ?? item['site_id'])?.toString() ?? 'post';
     final String rating =
         (item['rating'] as String? ?? 'unknown').toLowerCase();
     final String fileExt = (item['file_ext'] as String? ?? '').toLowerCase();
 
     final bool hasGroup = PostGroupHelper.hasGroup(item);
-    final bool isExplicit = ContentRating.parse(rating, siteId: site).isExplicit;
+    final bool isExplicit =
+        ContentRating.parse(rating, siteId: site).isExplicit;
     final bool isGif = const {
       'gif',
       'webm',
@@ -117,21 +95,15 @@ class _SakuraPostCardState extends State<SakuraPostCard> {
       onExit: (_) {
         if (_isHovered) setState(() => _isHovered = false);
       },
-      child: GestureDetector(
-        onTap: widget.onTap,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 140),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(12.0),
-            color: cs.surfaceContainerHighest.withAlpha(80),
-            border: Border.all(
-              color: _isHovered
-                  ? cs.primary.withAlpha(170)
-                  : cs.outlineVariant.withAlpha(90),
-              width: _isHovered ? 1.3 : 0.8,
-            ),
-          ),
-          clipBehavior: Clip.antiAlias,
+      child: Material(
+        color: cs.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(6),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: widget.onTap,
+          onLongPress: widget.onPreview,
+          onFocusChange: (value) => setState(() => _focused = value),
+          mouseCursor: SystemMouseCursors.click,
           child: AspectRatio(
             aspectRatio: aspectRatio,
             child: Stack(
@@ -152,25 +124,29 @@ class _SakuraPostCardState extends State<SakuraPostCard> {
                   Positioned(
                     top: 6,
                     left: 6,
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        if (showGroupBadge && hasGroup)
-                          _SakuraCardBadge(
-                            icon: Icons.photo_library_rounded,
-                            text: '图组',
-                            color: cs.primary.withAlpha(210),
-                          ),
-                        if (showGroupBadge && hasGroup && isGif)
-                          const SizedBox(width: 4),
-                        if (isGif)
-                          _SakuraCardBadge(
-                            text: fileExt.toUpperCase(),
-                            color: cs.primaryContainer.withAlpha(210),
-                            textColor: cs.onPrimaryContainer,
-                          ),
-                      ],
-                    ),
+                    right: showR18Badge && isExplicit ? 44 : 6,
+                    child: Align(
+                        alignment: Alignment.topLeft,
+                        child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (showGroupBadge && hasGroup)
+                                  _SakuraCardBadge(
+                                    icon: Icons.photo_library_rounded,
+                                    text: '图组',
+                                    color: Colors.black.withAlpha(155),
+                                  ),
+                                if (showGroupBadge && hasGroup && isGif)
+                                  const SizedBox(width: 4),
+                                if (isGif)
+                                  _SakuraCardBadge(
+                                    text: fileExt.toUpperCase(),
+                                    color: Colors.black.withAlpha(155),
+                                  ),
+                              ],
+                            ))),
                   ),
                 if (showR18Badge && isExplicit)
                   Positioned(
@@ -182,6 +158,32 @@ class _SakuraPostCardState extends State<SakuraPostCard> {
                       textColor: cs.onError,
                     ),
                   ),
+                if (_focused || _isHovered)
+                  IgnorePointer(
+                      child: DecoratedBox(
+                          decoration: BoxDecoration(
+                    border: Border.all(
+                        color: _focused ? cs.primary : Colors.white54,
+                        width: 2),
+                    borderRadius: BorderRadius.circular(6),
+                  ))),
+                if (widget.onPreview != null && (_focused || _isHovered))
+                  Positioned(
+                      bottom: 6,
+                      right: 6,
+                      child: Material(
+                        color: Colors.black.withAlpha(165),
+                        borderRadius: BorderRadius.circular(6),
+                        child: IconButton(
+                          tooltip: '直接看大图',
+                          onPressed: widget.onPreview,
+                          constraints: const BoxConstraints.tightFor(
+                              width: 34, height: 34),
+                          padding: EdgeInsets.zero,
+                          icon: const Icon(Icons.open_in_full,
+                              color: Colors.white, size: 18),
+                        ),
+                      )),
               ],
             ),
           ),

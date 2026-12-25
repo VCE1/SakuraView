@@ -17,6 +17,9 @@ import 'package:vce1_sakuraview/widgets/common/tag_action_sheet.dart';
 /// 提交检索或点击历史标签时会以独立路由压入 [SearchResultsPage]，从而保证
 /// 任意层级返回时必然先回到本搜索页（且输入法保持收起），绝不直接跳回主页。
 class SearchPage extends StatefulWidget {
+  final Widget Function(Widget field, Widget results)? desktopBuilder;
+  final VoidCallback? onActivate;
+  final bool active;
   final String? initialTag;
   final String? initialQuery;
 
@@ -24,13 +27,58 @@ class SearchPage extends StatefulWidget {
     super.key,
     this.initialTag,
     this.initialQuery,
+    this.desktopBuilder,
+    this.onActivate,
+    this.active = true,
   });
 
   @override
-  State<SearchPage> createState() => _SearchPageState();
+  State<SearchPage> createState() => SearchPageState();
 }
 
-class _SearchPageState extends State<SearchPage> {
+class SearchPageState extends State<SearchPage> {
+  final _results = GlobalKey<SearchResultsViewState>();
+  int _suggestRevision = 0;
+  String? _sourceId;
+  bool get _desktop => widget.desktopBuilder != null;
+
+  void focusSearch() {
+    _searchFocusNode.requestFocus();
+    _searchController.selection = TextSelection(
+        baseOffset: 0, extentOffset: _searchController.text.length);
+  }
+
+  void refreshResults() => _results.currentState?.reload();
+
+  void _cancelSuggestions() {
+    ++_suggestRevision;
+    _suggestDebounce?.cancel();
+    _suggestions = const [];
+    _isSuggestLoading = false;
+  }
+
+  bool dismissInput() {
+    final hadPanel =
+        _showFilters || _suggestions.isNotEmpty || _isSuggestLoading;
+    _unfocusAll();
+    setState(() {
+      _cancelSuggestions();
+      _showFilters = false;
+    });
+    return hadPanel;
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final source = Provider.of<SiteConfigProvider>(context).currentSourceId;
+    if (source != _sourceId) {
+      _sourceId = source;
+      _cancelSuggestions();
+      _inlineSort = _selectedSort = null;
+    }
+  }
+
   final TextEditingController _searchController = TextEditingController();
   final TextEditingController _uploaderController = TextEditingController();
   final TextEditingController _artistController = TextEditingController();
@@ -78,7 +126,6 @@ class _SearchPageState extends State<SearchPage> {
     _searchFocusNode.unfocus();
     _uploaderFocusNode.unfocus();
     _artistFocusNode.unfocus();
-    FocusManager.instance.primaryFocus?.unfocus();
   }
 
   @override
@@ -101,18 +148,16 @@ class _SearchPageState extends State<SearchPage> {
   }
 
   void _onQueryChanged(String value) {
-    setState(() {});
-    _suggestDebounce?.cancel();
-    final token = _currentEditingToken(value);
-    if (token.isEmpty) {
-      if (_suggestions.isNotEmpty) {
-        setState(() {
-          _suggestions = const [];
-          _isSuggestLoading = false;
-        });
+    widget.onActivate?.call();
+    setState(() {
+      _cancelSuggestions();
+      if (value.trim().isEmpty && _inlineQuery?.isNotEmpty == true) {
+        _inlineQuery = null;
       }
-      return;
-    }
+    });
+    final revision = _suggestRevision;
+    final token = _currentEditingToken(value);
+    if (token.isEmpty) return;
 
     final siteConfig = context.read<SiteConfigProvider>();
     if (!siteConfig.currentSource.capabilities.supportsTagAutocomplete) {
@@ -125,14 +170,17 @@ class _SearchPageState extends State<SearchPage> {
       try {
         final suggestions = await siteConfig.apiClient.suggestTags(token);
         if (!mounted) return;
-        if (_currentEditingToken(_searchController.text) == token) {
+        if (revision == _suggestRevision &&
+            _currentEditingToken(_searchController.text) == token) {
           setState(() {
             _suggestions = suggestions;
             _isSuggestLoading = false;
           });
         }
       } catch (_) {
-        if (mounted) setState(() => _isSuggestLoading = false);
+        if (mounted && revision == _suggestRevision) {
+          setState(() => _isSuggestLoading = false);
+        }
       }
     });
   }
@@ -146,7 +194,8 @@ class _SearchPageState extends State<SearchPage> {
       text: nextText,
       selection: TextSelection.collapsed(offset: nextText.length),
     );
-    setState(() => _suggestions = const []);
+    setState(_cancelSuggestions);
+    _searchFocusNode.requestFocus();
   }
 
   Future<void> _submitSearch({
@@ -161,20 +210,23 @@ class _SearchPageState extends State<SearchPage> {
     final sort = overrideSort ?? _selectedSort;
     if (query.isEmpty && uploader.isEmpty && artist.isEmpty) return;
 
-    _unfocusAll();
-    if (_suggestions.isNotEmpty) {
-      setState(() => _suggestions = const []);
-    }
-
+    widget.onActivate?.call();
+    dismissInput();
     if (query.isNotEmpty) {
       _searchController.text = query;
-      await context.read<RecentTagsNotifier>().addTag(query);
+      unawaited(context.read<RecentTagsNotifier>().addTag(query));
     }
 
     if (!mounted) return;
 
-    if (widget.initialQuery != null || widget.initialTag != null) {
+    if (_desktop || widget.initialQuery != null || widget.initialTag != null) {
       setState(() {
+        if (_inlineQuery == query &&
+            _inlineUploader == uploader &&
+            _inlineArtist == artist &&
+            _inlineSort == sort) {
+          refreshResults();
+        }
         _inlineQuery = query;
         _inlineUploader = uploader;
         _inlineArtist = artist;
@@ -217,161 +269,158 @@ class _SearchPageState extends State<SearchPage> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
-    final isLandscape =
-        MediaQuery.of(context).orientation == Orientation.landscape;
-    final siteConfig = context.watch<SiteConfigProvider>();
-    final caps = siteConfig.currentSource.capabilities;
-    final hasActiveFilters = _uploaderController.text.trim().isNotEmpty ||
+    final caps = context.watch<SiteConfigProvider>().currentSource.capabilities;
+    final filtered = _uploaderController.text.trim().isNotEmpty ||
         _artistController.text.trim().isNotEmpty ||
-        (_selectedSort != null && _selectedSort!.isNotEmpty);
-
-    return Material(
-      type: MaterialType.transparency,
-      child: GestureDetector(
-        behavior: HitTestBehavior.translucent,
-      onTap: () {
-        if (_suggestions.isNotEmpty) {
-          setState(() => _suggestions = const []);
-        }
-        _unfocusAll();
-      },
-      child: Column(
-        children: [
-          Padding(
-            padding: EdgeInsets.fromLTRB(
-              16,
-              isLandscape ? 4 : 8,
-              16,
-              isLandscape ? 4 : 6,
-            ),
-            child: Center(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 720),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Row(
-                      children: [
-                        Expanded(
-                          child: SizedBox(
-                            height: isLandscape ? 42 : 46,
-                            child: TextField(
-                              controller: _searchController,
-                              focusNode: _searchFocusNode,
-                              style: TextStyle(fontSize: isLandscape ? 13.5 : 14.5),
-                              decoration: InputDecoration(
-                                hintText: '搜索标签（输入自动联想）',
-                                prefixIcon: const Icon(Icons.search, size: 20),
-                                contentPadding: const EdgeInsets.symmetric(
-                                  horizontal: 14,
-                                  vertical: 0,
-                                ),
-                                suffixIcon: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    if (_isSuggestLoading)
-                                      const Padding(
-                                        padding: EdgeInsets.only(right: 6),
-                                        child: SizedBox(
-                                          width: 14,
-                                          height: 14,
-                                          child: CircularProgressIndicator(
-                                            strokeWidth: 1.8,
-                                          ),
-                                        ),
-                                      ),
-                                    if (_searchController.text.isNotEmpty)
-                                      IconButton(
-                                        icon: const Icon(Icons.clear, size: 18),
-                                        onPressed: () {
-                                          _searchController.clear();
-                                          setState(() {
-                                            _suggestions = const [];
-                                            _inlineQuery = null;
-                                          });
-                                        },
-                                      ),
-                                  ],
-                                ),
-                                filled: true,
-                                fillColor: cs.surfaceContainerHighest
-                                    .withValues(alpha: 0.6),
-                                border: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(24),
-                                  borderSide: BorderSide.none,
-                                ),
-                              ),
-                              textInputAction: TextInputAction.search,
-                              onChanged: _onQueryChanged,
-                              onSubmitted: (_) => _submitSearch(),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        FilledButton.tonal(
-                          style: FilledButton.styleFrom(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 14,
-                              vertical: 11,
-                            ),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(20),
-                            ),
-                          ),
+        (_selectedSort ?? '').isNotEmpty;
+    final recent = context.watch<RecentTagsNotifier>();
+    final query = _inlineQuery;
+    final saved = query != null &&
+        recent.hasQuickSearch(
+            query: query,
+            uploader: _inlineUploader,
+            artist: _inlineArtist,
+            sort: _inlineSort);
+    final hasQuery = _searchController.text.isNotEmpty;
+    final field = Row(children: [
+      Expanded(
+          child: SizedBox(
+              height: _desktop ? 38 : 44,
+              child: TextField(
+                controller: _searchController,
+                focusNode: _searchFocusNode,
+                style: const TextStyle(fontSize: 14),
+                textAlignVertical: TextAlignVertical.center,
+                textInputAction: TextInputAction.search,
+                onChanged: _onQueryChanged,
+                onSubmitted: (_) => _submitSearch(),
+                decoration: InputDecoration(
+                  isDense: true,
+                  hintText: '搜索标签',
+                  prefixIcon: _desktop && hasQuery
+                      ? IconButton(
+                          tooltip: '执行搜索',
+                          icon: const Icon(Icons.search_rounded, size: 20),
                           onPressed: _submitSearch,
-                          child: const Text('搜索'),
-                        ),
-                        const SizedBox(width: 6),
-                        IconButton.filledTonal(
-                          tooltip: '高级筛选',
-                          style: IconButton.styleFrom(
-                            backgroundColor: (_showFilters || hasActiveFilters)
-                                ? cs.primaryContainer
-                                : cs.surfaceContainerHighest.withValues(alpha: 0.65),
-                            foregroundColor: (_showFilters || hasActiveFilters)
-                                ? cs.onPrimaryContainer
-                                : cs.onSurface,
-                          ),
-                          icon: Icon(
-                            hasActiveFilters
-                                ? Icons.filter_alt_rounded
-                                : Icons.tune_rounded,
-                            size: 20,
-                          ),
+                        )
+                      : const Icon(Icons.search_rounded, size: 20),
+                  prefixIconConstraints: BoxConstraints(
+                      minWidth: 38, minHeight: _desktop ? 38 : 44),
+                  suffixIconConstraints: BoxConstraints(
+                      minWidth: 34, minHeight: _desktop ? 38 : 44),
+                  contentPadding: const EdgeInsets.only(right: 8),
+                  suffixIcon: hasQuery
+                      ? IconButton(
+                          tooltip: '清除搜索',
+                          padding: EdgeInsets.zero,
+                          icon: _isSuggestLoading
+                              ? const SizedBox.square(
+                                  dimension: 14,
+                                  child: CircularProgressIndicator(
+                                      strokeWidth: 1.5))
+                              : const Icon(Icons.close, size: 17),
                           onPressed: () {
-                            setState(() => _showFilters = !_showFilters);
-                          },
-                        ),
-                      ],
-                    ),
-                    if (_showFilters) ...[
-                      const SizedBox(height: 8),
-                      _buildFilterPanel(context, caps),
-                    ],
-                    if (_suggestions.isNotEmpty) ...[
-                      const SizedBox(height: 6),
-                      _buildSuggestionsPanel(context),
-                    ],
-                  ],
+                            _searchController.clear();
+                            setState(() {
+                              _cancelSuggestions();
+                              _inlineQuery = null;
+                            });
+                            _searchFocusNode.requestFocus();
+                          })
+                      : _desktop
+                          ? Padding(
+                              padding: const EdgeInsets.only(right: 12),
+                              child: Center(
+                                  widthFactor: 1,
+                                  child: Text('Ctrl F',
+                                      style: TextStyle(
+                                          fontSize: 12,
+                                          color: cs.onSurfaceVariant))))
+                          : null,
                 ),
-              ),
-            ),
-          ),
+              ))),
+      if (!_desktop) ...[
+        const SizedBox(width: 8),
+        FilledButton(
+            style: FilledButton.styleFrom(
+                minimumSize: const Size(56, 42),
+                padding: const EdgeInsets.symmetric(horizontal: 12)),
+            onPressed: _submitSearch,
+            child: const Text('搜索')),
+      ],
+      const SizedBox(width: 4),
+      IconButton(
+          tooltip: '高级筛选',
+          color: filtered || _showFilters ? cs.primary : cs.onSurfaceVariant,
+          icon: Icon(filtered ? Icons.filter_alt_rounded : Icons.tune_rounded,
+              size: 21),
+          onPressed: () {
+            widget.onActivate?.call();
+            _unfocusAll();
+            setState(() {
+              _cancelSuggestions();
+              _showFilters = !_showFilters;
+            });
+          }),
+      if (_desktop && widget.active && query != null)
+        IconButton(
+            tooltip: saved ? '已加入快速搜索' : '收藏到快速搜索',
+            icon: Icon(saved ? Icons.bookmark : Icons.bookmark_add_outlined,
+                size: 20),
+            onPressed: () => recent.toggleQuickSearch(
+                query: query,
+                uploader: _inlineUploader,
+                artist: _inlineArtist,
+                sort: _inlineSort,
+                label: query.isNotEmpty
+                    ? query
+                    : [_inlineArtist, _inlineUploader].join(' ').trim())),
+    ]);
+
+    final results = GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onTap: dismissInput,
+      child: LayoutBuilder(builder: (context, box) {
+        final showPanel = _suggestions.isNotEmpty || _showFilters;
+        return Column(children: [
+          if (showPanel)
+            ConstrainedBox(
+                constraints: BoxConstraints(
+                    maxWidth: 760, maxHeight: box.maxHeight * 0.82),
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(12, 6, 12, 8),
+                  child: _suggestions.isNotEmpty
+                      ? _buildSuggestionsPanel(context)
+                      : _buildFilterPanel(context, caps),
+                )),
           Expanded(
-            child: _inlineQuery != null && _inlineQuery!.isNotEmpty
-                ? SearchResultsView(
-                    query: _inlineQuery!,
-                    uploader: _inlineUploader,
-                    artist: _inlineArtist,
-                    sort: _inlineSort,
-                    bottomPadding: 86,
-                  )
-                  : _buildSearchHub(theme),
-            ),
-          ],
-        ),
-      ),
+              child: query != null
+                  ? SearchResultsView(
+                      key: _results,
+                      query: query,
+                      uploader: _inlineUploader,
+                      artist: _inlineArtist,
+                      sort: _inlineSort)
+                  : _buildSearchHub(theme)),
+        ]);
+      }),
     );
+
+    if (_desktop) return widget.desktopBuilder!(field, results);
+    return Material(
+        type: MaterialType.transparency,
+        child: Column(children: [
+          ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 62),
+              child: Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 10, 8, 8),
+                  child: Center(
+                    child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 760),
+                        child: field),
+                  ))),
+          Expanded(child: results),
+        ]));
   }
 
   Widget _buildFilterPanel(BuildContext context, SourceCapabilities caps) {
@@ -415,7 +464,8 @@ class _SearchPageState extends State<SearchPage> {
                   style: const TextStyle(fontSize: 13),
                   decoration: InputDecoration(
                     labelText: '上传者筛选',
-                    hintText: caps.supportsUploaderFilter ? '输入上传者用户名' : '当前图源不支持',
+                    hintText:
+                        caps.supportsUploaderFilter ? '输入上传者用户名' : '当前图源不支持',
                     isDense: true,
                     border: OutlineInputBorder(
                       borderRadius: BorderRadius.circular(10),
@@ -437,7 +487,8 @@ class _SearchPageState extends State<SearchPage> {
                   return Padding(
                     padding: const EdgeInsets.only(right: 6),
                     child: ChoiceChip(
-                      label: Text(opt.label, style: const TextStyle(fontSize: 12)),
+                      label:
+                          Text(opt.label, style: const TextStyle(fontSize: 12)),
                       selected: selected,
                       visualDensity: VisualDensity.compact,
                       onSelected: (_) {
@@ -552,25 +603,28 @@ class _SearchPageState extends State<SearchPage> {
 
         if (presets.isEmpty && tags.isEmpty && followedTags.isEmpty) {
           return Center(
+              child: SingleChildScrollView(
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                Icon(Icons.search_rounded, size: 48, color: Colors.grey[400]),
+                Icon(Icons.search_rounded,
+                    size: 36, color: cs.onSurfaceVariant),
                 const SizedBox(height: 12),
                 Text(
-                  '输入标签或打开筛选查找作品',
-                  style: TextStyle(color: Colors.grey[500], fontSize: 15),
+                  '输入标签，或按画师和上传者筛选',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: cs.onSurfaceVariant, fontSize: 15),
                 ),
               ],
             ),
-          );
+          ));
         }
 
         return SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(16, 4, 16, 86),
+          padding: const EdgeInsets.fromLTRB(18, 12, 18, 24),
           child: Center(
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 680),
+              constraints: const BoxConstraints(maxWidth: 760),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
@@ -580,8 +634,8 @@ class _SearchPageState extends State<SearchPage> {
                         Text(
                           '快速搜索预设',
                           style: theme.textTheme.titleSmall?.copyWith(
-                            color: cs.primary,
-                            fontWeight: FontWeight.bold,
+                            color: cs.onSurface,
+                            fontWeight: FontWeight.w600,
                           ),
                         ),
                         const Spacer(),
@@ -608,7 +662,8 @@ class _SearchPageState extends State<SearchPage> {
                             style: const TextStyle(fontSize: 13),
                           ),
                           deleteIcon: const Icon(Icons.close, size: 16),
-                          onDeleted: () => recentTags.removeQuickSearch(entry.id),
+                          onDeleted: () =>
+                              recentTags.removeQuickSearch(entry.id),
                           onPressed: () => _submitSearch(
                             overrideQuery: entry.query,
                             overrideUploader: entry.uploader,
@@ -616,7 +671,7 @@ class _SearchPageState extends State<SearchPage> {
                             overrideSort: entry.sort,
                           ),
                           shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(20),
+                            borderRadius: BorderRadius.circular(7),
                           ),
                         );
                       }).toList(),
@@ -629,13 +684,14 @@ class _SearchPageState extends State<SearchPage> {
                         Text(
                           '特别关注',
                           style: theme.textTheme.titleSmall?.copyWith(
-                            color: cs.primary,
-                            fontWeight: FontWeight.bold,
+                            color: cs.onSurface,
+                            fontWeight: FontWeight.w600,
                           ),
                         ),
                         const Spacer(),
                         TextButton.icon(
-                          icon: const Icon(Icons.star_outline_rounded, size: 16),
+                          icon:
+                              const Icon(Icons.star_outline_rounded, size: 16),
                           label: const Text('清空关注'),
                           onPressed: () =>
                               FollowedTagsService.instance.clearAll(),
@@ -675,7 +731,7 @@ class _SearchPageState extends State<SearchPage> {
                                 FollowedTagsService.instance.removeTag(tag),
                             onPressed: () => _submitSearch(overrideQuery: tag),
                             shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(20),
+                              borderRadius: BorderRadius.circular(7),
                             ),
                           ),
                         );
@@ -689,8 +745,8 @@ class _SearchPageState extends State<SearchPage> {
                         Text(
                           '最近搜索',
                           style: theme.textTheme.titleSmall?.copyWith(
-                            color: cs.primary,
-                            fontWeight: FontWeight.bold,
+                            color: cs.onSurface,
+                            fontWeight: FontWeight.w600,
                           ),
                         ),
                         const Spacer(),
@@ -737,7 +793,7 @@ class _SearchPageState extends State<SearchPage> {
                             onDeleted: () => recentTags.removeTag(tag),
                             onPressed: () => _submitSearch(overrideQuery: tag),
                             shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(20),
+                              borderRadius: BorderRadius.circular(7),
                             ),
                           ),
                         );

@@ -91,6 +91,7 @@ enum _ResolutionTier {
 class SakuraPhotoGalleryViewer extends StatefulWidget {
   final List<Map<String, dynamic>> posts;
   final int initialIndex;
+  final ValueChanged<int>? onPageChanged;
   final bool isLocal;
   final ValueChanged<String>? onTagSelected;
 
@@ -98,6 +99,7 @@ class SakuraPhotoGalleryViewer extends StatefulWidget {
     super.key,
     required this.posts,
     this.initialIndex = 0,
+    this.onPageChanged,
     this.isLocal = false,
     this.onTagSelected,
   });
@@ -116,6 +118,9 @@ class _SakuraPhotoGalleryViewerState extends State<SakuraPhotoGalleryViewer>
   bool _showUI = true;
   bool _tabletDetailOpen = false;
   double _dragOffsetY = 0.0;
+  bool _touchDrag = false;
+  Duration? _lastWheelTurn;
+  final Map<int, PhotoViewScaleStateController> _scaleStates = {};
 
   final Map<int, PhotoViewController> _photoControllers = {};
   final Map<int, _ResolutionTier> _activeTiers = {};
@@ -123,8 +128,7 @@ class _SakuraPhotoGalleryViewerState extends State<SakuraPhotoGalleryViewer>
   final Map<int, bool> _originalFailed = {};
   final Map<int, String> _resolvedMasterUrls = {};
 
-  final Map<int, ImageStream> _imageStreams = {};
-  final Map<int, ImageStreamListener> _streamListeners = {};
+  final Map<ImageStreamListener, ImageStream> _pendingImages = {};
   final Map<String, int> _userVotes = {};
   final Set<String> _votingPostKeys = {};
 
@@ -241,8 +245,7 @@ class _SakuraPhotoGalleryViewerState extends State<SakuraPhotoGalleryViewer>
     bool preloadImages = true;
     bool viewOriginalByDefault = false;
 
-    final settingsProvider =
-        SettingsProvider.maybeOf(context, listen: false);
+    final settingsProvider = SettingsProvider.maybeOf(context, listen: false);
     if (settingsProvider != null) {
       if (!settingsProvider.isLoaded) {
         await settingsProvider.load();
@@ -276,11 +279,12 @@ class _SakuraPhotoGalleryViewerState extends State<SakuraPhotoGalleryViewer>
   void dispose() {
     _focusNode.dispose();
     _pageController.dispose();
-    for (final entry in _imageStreams.entries) {
-      final listener = _streamListeners[entry.key];
-      if (listener != null) {
-        entry.value.removeListener(listener);
-      }
+    for (final entry in _pendingImages.entries) {
+      entry.value.removeListener(entry.key);
+    }
+    _pendingImages.clear();
+    for (final state in _scaleStates.values) {
+      state.dispose();
     }
     for (final ctrl in _photoControllers.values) {
       ctrl.dispose();
@@ -293,23 +297,22 @@ class _SakuraPhotoGalleryViewerState extends State<SakuraPhotoGalleryViewer>
   }
 
   bool _isCurrentZoomed() {
-    final ctrl = _photoControllers[_currentIndex];
-    if (ctrl == null) return false;
-    final scale = ctrl.scale ?? 1.0;
-    return scale > 1.05;
+    final state = _scaleStates[_currentIndex]?.scaleState;
+    return state == PhotoViewScaleState.zoomedIn ||
+        state == PhotoViewScaleState.covering ||
+        state == PhotoViewScaleState.originalSize;
   }
 
   void _adjustZoom(double factor) {
-    if (widget.posts.isEmpty) return;
-    final ctrl = _getController(_currentIndex);
-    final current = ctrl.scale ?? 1.0;
-    final next = (current * factor).clamp(0.4, 8.0);
-    ctrl.scale = next;
+    final ctrl = _photoControllers[_currentIndex];
+    final current = ctrl?.scale;
+    if (current == null || current <= 0) return;
+    ctrl!.scale = (current * factor).clamp(0.01, 16.0);
   }
 
   void _resetZoom() {
-    final ctrl = _photoControllers[_currentIndex];
-    ctrl?.reset();
+    _photoControllers[_currentIndex]?.reset();
+    _scaleStates[_currentIndex]?.reset();
   }
 
   String _getThumbnailUrl(Map<String, dynamic> post) {
@@ -335,11 +338,9 @@ class _SakuraPhotoGalleryViewerState extends State<SakuraPhotoGalleryViewer>
   }
 
   String _getOrigUrl(Map<String, dynamic> post) {
-    final remoteOrig = (post['file_url'] ??
-            post['original_url'] ??
-            post['jpeg_url'] ??
-            '')
-        .toString();
+    final remoteOrig =
+        (post['file_url'] ?? post['original_url'] ?? post['jpeg_url'] ?? '')
+            .toString();
     final isLocalFlag = post['is_local_file'] == true || widget.isLocal;
     if (isLocalFlag) {
       final localPath = (post['local_file_path'] ??
@@ -374,14 +375,18 @@ class _SakuraPhotoGalleryViewerState extends State<SakuraPhotoGalleryViewer>
       late ImageStreamListener listener;
       listener = ImageStreamListener(
         (info, synchronousCall) {
+          _pendingImages.remove(listener);
           stream.removeListener(listener);
+          info.dispose();
           onLoaded();
         },
         onError: (dynamic error, StackTrace? stackTrace) {
+          _pendingImages.remove(listener);
           stream.removeListener(listener);
           onError?.call();
         },
       );
+      _pendingImages[listener] = stream;
       stream.addListener(listener);
     } catch (_) {
       onError?.call();
@@ -447,7 +452,8 @@ class _SakuraPhotoGalleryViewerState extends State<SakuraPhotoGalleryViewer>
     final origUrl = _getOrigUrl(post);
     if (site == 'zerochan' || origUrl.contains('zerochan.net')) {
       try {
-        final apiClient = context.read<SiteConfigProvider>().apiClient;
+        final apiClient =
+            context.read<SiteConfigProvider>().adapterFor('zerochan');
         final detail = await apiClient.getPostDetail(post['id'].toString());
         if (detail != null && mounted) {
           if (detail.fileUrl != null && detail.fileUrl!.isNotEmpty) {
@@ -478,8 +484,9 @@ class _SakuraPhotoGalleryViewerState extends State<SakuraPhotoGalleryViewer>
       }
     }
 
+    if (!mounted) return;
     _resolveUrl(
-      sampleUrl,
+      _getSampleUrl(post),
       onLoaded: () {
         if (mounted && _activeTiers[index] != _ResolutionTier.original) {
           setState(() {
@@ -515,7 +522,8 @@ class _SakuraPhotoGalleryViewerState extends State<SakuraPhotoGalleryViewer>
     final site = post['site']?.toString().toLowerCase() ?? '';
     if (site == 'zerochan' || origUrl.contains('zerochan.net')) {
       try {
-        final apiClient = context.read<SiteConfigProvider>().apiClient;
+        final apiClient =
+            context.read<SiteConfigProvider>().adapterFor('zerochan');
         final detail = await apiClient.getPostDetail(post['id'].toString());
         if (detail?.fileUrl != null && detail!.fileUrl!.isNotEmpty) {
           origUrl = detail.fileUrl!;
@@ -527,6 +535,7 @@ class _SakuraPhotoGalleryViewerState extends State<SakuraPhotoGalleryViewer>
       }
     }
 
+    if (!mounted) return;
     if (origUrl.isEmpty) {
       _showToast('未找到原图地址');
       return;
@@ -556,7 +565,7 @@ class _SakuraPhotoGalleryViewerState extends State<SakuraPhotoGalleryViewer>
             _originalLoading[index] = false;
             _originalFailed[index] = true;
           });
-          _showToast('原图加载失败，请重试');
+          if (_currentIndex == index) _showToast('原图加载失败，请重试');
         }
       },
     );
@@ -566,8 +575,7 @@ class _SakuraPhotoGalleryViewerState extends State<SakuraPhotoGalleryViewer>
     Map<String, dynamic> post,
     SiteConfigProvider siteProvider,
   ) {
-    final explicit =
-        (post['site_id'] ?? post['site'])?.toString().trim() ?? '';
+    final explicit = (post['site_id'] ?? post['site'])?.toString().trim() ?? '';
     return explicit.isNotEmpty ? explicit : siteProvider.currentSourceId;
   }
 
@@ -581,6 +589,10 @@ class _SakuraPhotoGalleryViewerState extends State<SakuraPhotoGalleryViewer>
     if (postId.isEmpty) return;
     final siteProvider = context.read<SiteConfigProvider>();
     final siteId = _resolvePostSiteId(post, siteProvider);
+    if (siteProvider.findSourceById(siteId)?.capabilities.supportsVoting !=
+        true) {
+      return;
+    }
     final adapter = siteProvider.adapterFor(siteId);
     if (!adapter.descriptor.capabilities.supportsVoting ||
         !adapter.hasWriteCredentials) {
@@ -588,14 +600,16 @@ class _SakuraPhotoGalleryViewerState extends State<SakuraPhotoGalleryViewer>
     }
     final key = _voteCacheKey(siteId, postId);
     if (_userVotes.containsKey(key)) return;
-    final state = await adapter.fetchPostVoteState(postId);
-    if (!mounted || state == null) return;
-    setState(() {
-      _userVotes[key] = state.userVote;
-      if (state.postScore != null) {
-        post['score'] = state.postScore;
-      }
-    });
+    try {
+      final state = await adapter.fetchPostVoteState(postId);
+      if (!mounted || state == null || _userVotes.containsKey(key)) return;
+      setState(() {
+        _userVotes[key] = state.userVote;
+        if (state.postScore != null) post['score'] = state.postScore;
+      });
+    } catch (error) {
+      _log.fine('Vote state unavailable: $error');
+    }
   }
 
   Future<void> _voteGalleryPost(
@@ -734,8 +748,15 @@ class _SakuraPhotoGalleryViewerState extends State<SakuraPhotoGalleryViewer>
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
     final key = event.logicalKey;
     if (key == LogicalKeyboardKey.escape) {
-      Navigator.of(context).maybePop();
+      if (_tabletDetailOpen) {
+        setState(() => _tabletDetailOpen = false);
+      } else {
+        Navigator.of(context).maybePop();
+      }
       return KeyEventResult.handled;
+    } else if (HardwareKeyboard.instance.isControlPressed ||
+        HardwareKeyboard.instance.isAltPressed) {
+      return KeyEventResult.ignored;
     } else if (key == LogicalKeyboardKey.arrowLeft ||
         key == LogicalKeyboardKey.keyA) {
       _previousPage();
@@ -815,10 +836,16 @@ class _SakuraPhotoGalleryViewerState extends State<SakuraPhotoGalleryViewer>
         }
       },
       onPointerSignal: (event) {
-        if (event is PointerScrollEvent) {
+        if (event is PointerScrollEvent && event.scrollDelta.dy != 0) {
           if (HardwareKeyboard.instance.isControlPressed) {
             _adjustZoom(event.scrollDelta.dy < 0 ? 1.15 : 1 / 1.15);
           } else if (!_isCurrentZoomed()) {
+            final last = _lastWheelTurn;
+            if (last != null &&
+                event.timeStamp - last < const Duration(milliseconds: 280)) {
+              return;
+            }
+            _lastWheelTurn = event.timeStamp;
             if (event.scrollDelta.dy > 0) {
               _nextPage();
             } else if (event.scrollDelta.dy < 0) {
@@ -829,176 +856,232 @@ class _SakuraPhotoGalleryViewerState extends State<SakuraPhotoGalleryViewer>
       },
       child: Stack(
         children: [
-        // Pull-down dismiss drag detector
-        GestureDetector(
-          onVerticalDragUpdate: (details) {
-            if (_isCurrentZoomed()) return;
-            setState(() {
-              _dragOffsetY += details.delta.dy;
-              if (_dragOffsetY < 0) _dragOffsetY = 0;
-            });
-          },
-          onVerticalDragEnd: (details) {
-            if (_dragOffsetY > 110 || (details.primaryVelocity ?? 0) > 650) {
-              Navigator.of(context).maybePop();
-            } else {
+          // Pull-down dismiss drag detector
+          GestureDetector(
+            onVerticalDragStart: (details) {
+              _touchDrag = details.kind == PointerDeviceKind.touch &&
+                  !_isCurrentZoomed();
+            },
+            onVerticalDragCancel: () => setState(() => _dragOffsetY = 0),
+            onVerticalDragUpdate: (details) {
+              if (!_touchDrag || _isCurrentZoomed()) return;
               setState(() {
-                _dragOffsetY = 0.0;
+                _dragOffsetY += details.delta.dy;
+                if (_dragOffsetY < 0) _dragOffsetY = 0;
               });
-            }
-          },
-          child: Transform.translate(
-            offset: Offset(0, _dragOffsetY),
-            child: Transform.scale(
-              scale: currentScale,
-              child: PhotoViewGallery.builder(
-                pageController: _pageController,
-                scrollPhysics: widget.posts.length <= 1
-                    ? const NeverScrollableScrollPhysics()
-                    : const BouncingScrollPhysics(),
-                itemCount: widget.posts.length,
-                gaplessPlayback: true,
-                builder: (context, index) {
-                  final item = widget.posts[index];
-                  final isLocal =
-                      item['is_local_file'] == true || widget.isLocal;
-                  final ext = item['file_ext']?.toString();
-                  final rawOrig = _getOrigUrl(item);
-                  final rawSample = _getSampleUrl(item);
-                  final isVideoItem = SourceUrlResolver.isVideoMedia(
-                        url: rawOrig,
-                        fileExt: ext,
-                      ) ||
-                      SourceUrlResolver.isVideoMedia(url: rawSample) ||
-                      (isLocal && SourceUrlResolver.isVideoMedia(url: rawOrig));
+            },
+            onVerticalDragEnd: (details) {
+              if (_touchDrag &&
+                  !_isCurrentZoomed() &&
+                  (_dragOffsetY > 110 ||
+                      (details.primaryVelocity ?? 0) > 650)) {
+                Navigator.of(context).maybePop();
+              } else {
+                setState(() {
+                  _dragOffsetY = 0.0;
+                });
+              }
+            },
+            child: Transform.translate(
+              offset: Offset(0, _dragOffsetY),
+              child: Transform.scale(
+                scale: currentScale,
+                child: PhotoViewGallery.builder(
+                  pageController: _pageController,
+                  scrollPhysics: widget.posts.length <= 1
+                      ? const NeverScrollableScrollPhysics()
+                      : const BouncingScrollPhysics(),
+                  itemCount: widget.posts.length,
+                  gaplessPlayback: true,
+                  builder: (context, index) {
+                    final item = widget.posts[index];
+                    final isLocal =
+                        item['is_local_file'] == true || widget.isLocal;
+                    final ext = item['file_ext']?.toString();
+                    final rawOrig = _getOrigUrl(item);
+                    final rawSample = _getSampleUrl(item);
+                    final isVideoItem = SourceUrlResolver.isVideoMedia(
+                          url: rawOrig,
+                          fileExt: ext,
+                        ) ||
+                        SourceUrlResolver.isVideoMedia(url: rawSample) ||
+                        (isLocal &&
+                            SourceUrlResolver.isVideoMedia(url: rawOrig));
 
-                  final postId = item['id']?.toString() ?? '$index';
-                  final site = item['site_id']?.toString() ??
-                      item['site']?.toString() ??
-                      'post';
-                  final heroTag = 'post_hero_${site}_$postId';
+                    final postId = item['id']?.toString() ?? '$index';
+                    final site = item['site_id']?.toString() ??
+                        item['site']?.toString() ??
+                        'post';
+                    final heroTag = 'post_hero_${site}_$postId';
 
-                  if (isVideoItem) {
-                    final playableUrl = isLocal
-                        ? rawOrig
-                        : (SourceUrlResolver.isVideoMedia(url: rawOrig)
-                            ? rawOrig
-                            : rawSample);
-                    return PhotoViewGalleryPageOptions.customChild(
-                      child: SakuraVideoPlayer(
-                        videoUrl: playableUrl,
-                        posterUrl: _getThumbnailUrl(item),
-                        siteId: site,
-                        autoPlay: index == _currentIndex,
-                        looping: true,
-                        compact: false,
-                        onTapBackground: () {
-                          setState(() {
-                            _showUI = !_showUI;
-                          });
-                        },
-                      ),
+                    if (isVideoItem) {
+                      final playableUrl = isLocal
+                          ? rawOrig
+                          : (SourceUrlResolver.isVideoMedia(url: rawOrig)
+                              ? rawOrig
+                              : rawSample);
+                      return PhotoViewGalleryPageOptions.customChild(
+                        child: SakuraVideoPlayer(
+                          videoUrl: playableUrl,
+                          posterUrl: _getThumbnailUrl(item),
+                          siteId: site,
+                          autoPlay: index == _currentIndex,
+                          looping: true,
+                          compact: false,
+                          onTapBackground: () {
+                            setState(() {
+                              _showUI = !_showUI;
+                            });
+                          },
+                        ),
+                        initialScale: PhotoViewComputedScale.contained,
+                        minScale: PhotoViewComputedScale.contained,
+                        maxScale: PhotoViewComputedScale.contained,
+                        heroAttributes: (index == _currentIndex ||
+                                index == widget.initialIndex)
+                            ? PhotoViewHeroAttributes(tag: heroTag)
+                            : null,
+                      );
+                    }
+
+                    final currentTier =
+                        _activeTiers[index] ?? _ResolutionTier.thumbnail;
+                    final localFilePath = _effectiveLocalFilePath(index);
+                    final hasLocalOrig = _hasLocalDownloadedOriginal(index);
+                    final bool useLocalFile = localFilePath != null &&
+                        File(localFilePath).existsSync() &&
+                        (hasLocalOrig ||
+                            currentTier != _ResolutionTier.original);
+
+                    final String effectiveUrl;
+                    if (useLocalFile) {
+                      effectiveUrl = localFilePath;
+                    } else {
+                      switch (currentTier) {
+                        case _ResolutionTier.original:
+                          effectiveUrl = _resolvedMasterUrls[index] ?? rawOrig;
+                          break;
+                        case _ResolutionTier.sample:
+                          effectiveUrl = rawSample;
+                          break;
+                        case _ResolutionTier.thumbnail:
+                          effectiveUrl = _getThumbnailUrl(item);
+                          break;
+                      }
+                    }
+
+                    final ImageProvider provider;
+                    if (useLocalFile) {
+                      provider = FileImage(File(effectiveUrl));
+                    } else {
+                      provider = createSiteImageProvider(
+                        effectiveUrl,
+                        siteId: (item['site_id'] ?? item['site'])?.toString(),
+                      );
+                    }
+
+                    return PhotoViewGalleryPageOptions(
+                      controller: _getController(index),
+                      scaleStateController: _scaleStates.putIfAbsent(
+                          index, () => PhotoViewScaleStateController()),
+                      imageProvider: provider,
+                      filterQuality: FilterQuality.medium,
                       initialScale: PhotoViewComputedScale.contained,
-                      minScale: PhotoViewComputedScale.contained,
-                      maxScale: PhotoViewComputedScale.contained,
+                      minScale: PhotoViewComputedScale.contained * 0.8,
+                      maxScale: PhotoViewComputedScale.covered * 4.5,
                       heroAttributes: (index == _currentIndex ||
                               index == widget.initialIndex)
                           ? PhotoViewHeroAttributes(tag: heroTag)
                           : null,
+                      onTapUp: (_, __, ___) {
+                        setState(() {
+                          _showUI = !_showUI;
+                        });
+                      },
+                      scaleStateCycle: (actual) {
+                        _loadMediumImage(index);
+                        switch (actual) {
+                          case PhotoViewScaleState.initial:
+                            return PhotoViewScaleState.covering;
+                          default:
+                            return PhotoViewScaleState.initial;
+                        }
+                      },
                     );
-                  }
-
-                  final currentTier =
-                      _activeTiers[index] ?? _ResolutionTier.thumbnail;
-                  final localFilePath = _effectiveLocalFilePath(index);
-                  final hasLocalOrig = _hasLocalDownloadedOriginal(index);
-                  final bool useLocalFile = localFilePath != null &&
-                      File(localFilePath).existsSync() &&
-                      (hasLocalOrig || currentTier != _ResolutionTier.original);
-
-                  final String effectiveUrl;
-                  if (useLocalFile) {
-                    effectiveUrl = localFilePath;
-                  } else {
-                    switch (currentTier) {
-                      case _ResolutionTier.original:
-                        effectiveUrl = _resolvedMasterUrls[index] ?? rawOrig;
-                        break;
-                      case _ResolutionTier.sample:
-                        effectiveUrl = rawSample;
-                        break;
-                      case _ResolutionTier.thumbnail:
-                        effectiveUrl = _getThumbnailUrl(item);
-                        break;
-                    }
-                  }
-
-                  final ImageProvider provider;
-                  if (useLocalFile) {
-                    provider = FileImage(File(effectiveUrl));
-                  } else {
-                    provider = createSiteImageProvider(
-                      effectiveUrl,
-                      siteId: (item['site_id'] ?? item['site'])?.toString(),
-                    );
-                  }
-
-                  return PhotoViewGalleryPageOptions(
-                    controller: _getController(index),
-                    imageProvider: provider,
-                    filterQuality: FilterQuality.medium,
-                    initialScale: PhotoViewComputedScale.contained,
-                    minScale: PhotoViewComputedScale.contained * 0.8,
-                    maxScale: PhotoViewComputedScale.covered * 4.5,
-                    heroAttributes: (index == _currentIndex ||
-                            index == widget.initialIndex)
-                        ? PhotoViewHeroAttributes(tag: heroTag)
-                        : null,
-                    onTapUp: (_, __, ___) {
-                      setState(() {
-                        _showUI = !_showUI;
-                      });
-                    },
-                    scaleStateCycle: (actual) {
-                      _loadMediumImage(index);
-                      switch (actual) {
-                        case PhotoViewScaleState.initial:
-                          return PhotoViewScaleState.covering;
-                        default:
-                          return PhotoViewScaleState.initial;
-                      }
-                    },
-                  );
-                },
-                loadingBuilder: (_, event) => const Center(
-                  child: SizedBox(
-                    width: 28,
-                    height: 28,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2.2,
-                      color: Colors.white70,
+                  },
+                  loadingBuilder: (_, event) => const Center(
+                    child: SizedBox(
+                      width: 28,
+                      height: 28,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2.2,
+                        color: Colors.white70,
+                      ),
                     ),
                   ),
-                ),
-                onPageChanged: (index) {
-                  setState(() {
-                    _currentIndex = index;
-                    _dragOffsetY = 0.0;
-                  });
-                  if (index >= 0 && index < widget.posts.length) {
-                    HistoryService.instance.addHistory(widget.posts[index]);
-                    _loadPageWithSettings(index);
-                  }
-                },
-                backgroundDecoration: const BoxDecoration(
-                  color: Colors.transparent,
+                  onPageChanged: (index) {
+                    setState(() {
+                      _currentIndex = index;
+                      _dragOffsetY = 0.0;
+                    });
+                    if (index >= 0 && index < widget.posts.length) {
+                      widget.onPageChanged?.call(index);
+                      HistoryService.instance.addHistory(widget.posts[index]);
+                      _loadPageWithSettings(index);
+                    }
+                  },
+                  backgroundDecoration: const BoxDecoration(
+                    color: Colors.transparent,
+                  ),
                 ),
               ),
             ),
           ),
-        ),
 
-        // Top action bar (animated overlay，专注看图，移除左右翻页悬浮按钮与占位控件)
+          if (widget.posts.length > 1 && _showUI)
+            Positioned(
+                left: 0,
+                right: 0,
+                bottom: 0,
+                child: SafeArea(
+                    top: false,
+                    child: Padding(
+                      padding: EdgeInsets.only(
+                          bottom: SourceUrlResolver.isVideoMedia(
+                                  url: _getOrigUrl(post),
+                                  fileExt: post['file_ext']?.toString())
+                              ? 72
+                              : 16),
+                      child: Center(
+                          child: Material(
+                        color: const Color(0xBC191A1D),
+                        borderRadius: BorderRadius.circular(8),
+                        child: Row(mainAxisSize: MainAxisSize.min, children: [
+                          IconButton(
+                              tooltip: '上一张',
+                              color: Colors.white,
+                              disabledColor: Colors.white38,
+                              onPressed:
+                                  _currentIndex > 0 ? _previousPage : null,
+                              icon: const Icon(Icons.chevron_left_rounded)),
+                          Flexible(
+                              child: Text(
+                                  '${_currentIndex + 1} / ${widget.posts.length}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                      color: Colors.white, fontSize: 13))),
+                          IconButton(
+                              tooltip: '下一张',
+                              color: Colors.white,
+                              disabledColor: Colors.white38,
+                              onPressed: _currentIndex + 1 < widget.posts.length
+                                  ? _nextPage
+                                  : null,
+                              icon: const Icon(Icons.chevron_right_rounded)),
+                        ]),
+                      )),
+                    ))),
           Positioned(
             top: 0,
             left: 0,
@@ -1008,7 +1091,8 @@ class _SakuraPhotoGalleryViewerState extends State<SakuraPhotoGalleryViewer>
               duration: const Duration(milliseconds: 220),
               child: IgnorePointer(
                 ignoring: !_showUI,
-                child: _buildTopBar(post),
+                child: LayoutBuilder(
+                    builder: (_, box) => _buildTopBar(post, box.maxWidth)),
               ),
             ),
           ),
@@ -1047,28 +1131,29 @@ class _SakuraPhotoGalleryViewerState extends State<SakuraPhotoGalleryViewer>
     );
   }
 
-  Widget _buildTopBar(Map<String, dynamic> post) {
+  Widget _buildTopBar(Map<String, dynamic> post, double width) {
+    final compact = width < 560;
     final topPadding = MediaQuery.of(context).padding.top;
     final postIdStr = post['id']?.toString() ?? '';
     final siteProvider = context.watch<SiteConfigProvider>();
     final siteId = _resolvePostSiteId(post, siteProvider);
-    final adapter = widget.isLocal ? null : siteProvider.adapterFor(siteId);
-    final supportsVoting =
-        !widget.isLocal && (adapter?.descriptor.capabilities.supportsVoting ?? false);
+    final supportsVoting = !widget.isLocal &&
+        (siteProvider.findSourceById(siteId)?.capabilities.supportsVoting ??
+            false);
     final voteKey = _voteCacheKey(siteId, postIdStr);
     final userVote = _userVotes[voteKey] ?? 0;
     final scoreValue = post['score'] is int
         ? post['score'] as int
         : int.tryParse(post['score']?.toString() ?? '') ?? 0;
 
-    final isOriginal = _activeTiers[_currentIndex] == _ResolutionTier.original ||
-        _hasLocalDownloadedOriginal(_currentIndex);
+    final isOriginal =
+        _activeTiers[_currentIndex] == _ResolutionTier.original ||
+            _hasLocalDownloadedOriginal(_currentIndex);
     final isLoadingOriginal = _originalLoading[_currentIndex] == true;
 
     final favNotifier = context.watch<FavoritesNotifier>();
-    final favKey = postIdStr.isNotEmpty
-        ? postIdStr
-        : (post['file_url']?.toString() ?? '');
+    final favKey =
+        postIdStr.isNotEmpty ? postIdStr : (post['file_url']?.toString() ?? '');
     final isFav = favNotifier.isFavorite(favKey);
 
     final downloadNotifier = _maybeDownloadNotifier(listen: true);
@@ -1079,364 +1164,211 @@ class _SakuraPhotoGalleryViewerState extends State<SakuraPhotoGalleryViewer>
             ) !=
             null;
 
+    final canVote = supportsVoting && postIdStr.isNotEmpty;
+    final video = SourceUrlResolver.isVideoMedia(
+        url: _getOrigUrl(post), fileExt: post['file_ext']?.toString());
+    final up = userVote > 0 ? '取消点赞' : '点赞 +1';
+    final down = userVote < 0 ? '取消点踩' : '点踩 -1';
+    const accent = Color(0xFFEAA6B8);
+    Widget action(IconData icon, String tooltip, VoidCallback onPressed,
+            {bool active = false}) =>
+        IconButton(
+            tooltip: tooltip,
+            icon: Icon(icon, size: 21, color: active ? accent : Colors.white),
+            onPressed: onPressed);
+
     return Container(
-      padding: EdgeInsets.fromLTRB(12, topPadding + 6, 12, 10),
-      decoration: BoxDecoration(
+      padding: EdgeInsets.fromLTRB(
+          compact ? 2 : 10, topPadding + 4, compact ? 2 : 10, 22),
+      decoration: const BoxDecoration(
         gradient: LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: [
-            Colors.black.withValues(alpha: 0.72),
-            Colors.black.withValues(alpha: 0.28),
-            Colors.transparent,
-          ],
-        ),
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [Color(0xC0121315), Color(0x84121315), Colors.transparent],
+            stops: [0, .56, 1]),
       ),
-      child: Row(
-        children: [
-          Material(
-            color: Colors.black38,
-            shape: const CircleBorder(),
-            clipBehavior: Clip.antiAlias,
-            child: IconButton(
-              icon: const Icon(
-                Icons.arrow_back_rounded,
-                color: Colors.white,
-                size: 22,
-              ),
-              tooltip: '返回',
-              onPressed: () => Navigator.of(context).maybePop(),
-            ),
-          ),
-          const SizedBox(width: 10),
-          if (postIdStr.isNotEmpty)
-            Expanded(
-              child: Text(
-                'POST #$postIdStr',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  color: Colors.white.withValues(alpha: 0.88),
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600,
+      child: SafeArea(
+          top: false,
+          bottom: false,
+          child: Row(
+            children: [
+              action(Icons.arrow_back_rounded, '返回',
+                  () => Navigator.of(context).maybePop()),
+              Expanded(
+                  child: Padding(
+                      padding: const EdgeInsets.only(left: 6),
+                      child: Text(postIdStr.isEmpty ? '' : 'POST #$postIdStr',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w500)))),
+              if (width >= 780 && !video) ...[
+                action(Icons.remove_rounded, '缩小 (-)', () => _adjustZoom(.8)),
+                action(Icons.fit_screen_outlined, '适应窗口 (0)', _resetZoom),
+                action(Icons.add_rounded, '放大 (+)', () => _adjustZoom(1.25)),
+                const SizedBox(width: 16),
+              ],
+              if (!compact && canVote) ...[
+                action(
+                    userVote > 0
+                        ? Icons.thumb_up_rounded
+                        : Icons.thumb_up_outlined,
+                    up,
+                    () => _voteGalleryPost(post, 1),
+                    active: userVote > 0),
+                Text('$scoreValue',
+                    style: const TextStyle(color: Colors.white, fontSize: 13)),
+                action(
+                    userVote < 0
+                        ? Icons.thumb_down_rounded
+                        : Icons.thumb_down_outlined,
+                    down,
+                    () => _voteGalleryPost(post, -1),
+                    active: userVote < 0),
+                const SizedBox(width: 8),
+              ],
+              if (!video)
+                IconButton(
+                  icon: isLoadingOriginal
+                      ? const SizedBox.square(
+                          dimension: 18,
+                          child: CircularProgressIndicator(
+                              strokeWidth: 2, color: Colors.white))
+                      : Stack(clipBehavior: Clip.none, children: [
+                          Icon(
+                              isOriginal ? Icons.hd_rounded : Icons.hd_outlined,
+                              color: isOriginal ? accent : Colors.white,
+                              size: 23),
+                          if (isOriginal)
+                            const Positioned(
+                                right: -6,
+                                bottom: -4,
+                                child: Icon(Icons.check_rounded,
+                                    size: 13, color: Colors.white)),
+                        ]),
+                  tooltip: isOriginal
+                      ? '已勾选原图 (HD)'
+                      : _originalFailed[_currentIndex] == true
+                          ? '重试加载原图'
+                          : '加载高清原图',
+                  onPressed: () {
+                    if (!isOriginal && !isLoadingOriginal) {
+                      _requestOriginalImage(_currentIndex);
+                    }
+                  },
                 ),
-              ),
-            )
-          else
-            const Spacer(),
-
-          if (supportsVoting && postIdStr.isNotEmpty) ...[
-            Material(
-              color: Colors.black38,
-              shape: const StadiumBorder(),
-              clipBehavior: Clip.antiAlias,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 6),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    IconButton(
-                      visualDensity: VisualDensity.compact,
-                      constraints: const BoxConstraints(
-                        minWidth: 32,
-                        minHeight: 34,
-                      ),
-                      padding: EdgeInsets.zero,
-                      tooltip: userVote > 0 ? '取消赞同' : '赞同 +1',
-                      icon: Icon(
-                        userVote > 0
-                            ? Icons.thumb_up_rounded
-                            : Icons.thumb_up_outlined,
-                        size: 16,
-                        color: userVote > 0
-                            ? const Color(0xFFFF88B5)
-                            : Colors.white70,
-                      ),
-                      onPressed: () => _voteGalleryPost(post, 1),
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 2),
-                      child: Text(
-                        '$scoreValue',
-                        style: TextStyle(
-                          color: userVote > 0
-                              ? const Color(0xFFFF88B5)
-                              : (userVote < 0
-                                  ? const Color(0xFFFCA5A5)
-                                  : Colors.white),
-                          fontSize: 12,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ),
-                    IconButton(
-                      visualDensity: VisualDensity.compact,
-                      constraints: const BoxConstraints(
-                        minWidth: 32,
-                        minHeight: 34,
-                      ),
-                      padding: EdgeInsets.zero,
-                      tooltip: userVote < 0 ? '取消点踩' : '点踩 -1',
-                      icon: Icon(
-                        userVote < 0
-                            ? Icons.thumb_down_rounded
-                            : Icons.thumb_down_outlined,
-                        size: 16,
-                        color: userVote < 0
-                            ? const Color(0xFFFCA5A5)
-                            : Colors.white70,
-                      ),
-                      onPressed: () => _voteGalleryPost(post, -1),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            const SizedBox(width: 4),
-          ],
-
-          // 1. HD 原图加载（下载或切换为原图时自动勾选提示）
-          Material(
-            color: isOriginal
-                ? Theme.of(context).colorScheme.primary.withValues(alpha: 0.28)
-                : Colors.black38,
-            shape: CircleBorder(
-              side: isOriginal
-                  ? BorderSide(
-                      color: Theme.of(context)
-                          .colorScheme
-                          .primary
-                          .withValues(alpha: 0.85),
-                      width: 1.2,
-                    )
-                  : BorderSide.none,
-            ),
-            clipBehavior: Clip.antiAlias,
-            child: IconButton(
-              icon: isLoadingOriginal
-                  ? const SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: Colors.white,
-                      ),
-                    )
-                  : Stack(
-                      clipBehavior: Clip.none,
-                      alignment: Alignment.center,
-                      children: [
-                        Icon(
-                          isOriginal ? Icons.hd_rounded : Icons.hd_outlined,
-                          color: isOriginal
-                              ? Theme.of(context).colorScheme.primary
-                              : Colors.white70,
-                          size: 21,
-                        ),
-                        if (isOriginal)
-                          Positioned(
-                            right: -4,
-                            top: -4,
-                            child: Container(
-                              width: 13,
-                              height: 13,
-                              decoration: BoxDecoration(
-                                color: const Color(0xFF10B981),
-                                shape: BoxShape.circle,
-                                border: Border.all(
-                                  color: Colors.black54,
-                                  width: 1,
-                                ),
-                              ),
-                              child: const Icon(
-                                Icons.check_rounded,
-                                size: 9,
-                                color: Colors.white,
-                              ),
-                            ),
-                          ),
-                      ],
-                    ),
-              tooltip: isOriginal ? '已勾选原图 (HD)' : '加载高清原图',
-              onPressed: () {
-                if (!isOriginal && !isLoadingOriginal) {
-                  _requestOriginalImage(_currentIndex);
-                }
-              },
-            ),
-          ),
-          const SizedBox(width: 4),
-
-          // 2. 收藏（支持 Danbooru 云端双向同步）
-          Material(
-            color: Colors.black38,
-            shape: const CircleBorder(),
-            clipBehavior: Clip.antiAlias,
-            child: IconButton(
-              icon: Icon(
-                isFav
-                    ? Icons.favorite_rounded
-                    : Icons.favorite_border_rounded,
-                color: isFav ? const Color(0xFFFF4B72) : Colors.white70,
-                size: 21,
-              ),
-              tooltip: isFav ? '取消收藏' : '添加收藏',
-              onPressed: () => _toggleGalleryFavorite(post),
-            ),
-          ),
-          const SizedBox(width: 4),
-
-          // 3. 下载
-          Material(
-            color: Colors.black38,
-            shape: const CircleBorder(),
-            clipBehavior: Clip.antiAlias,
-            child: IconButton(
-              icon: Icon(
-                isDownloaded
-                    ? Icons.check_circle_rounded
-                    : Icons.download_rounded,
-                color: isDownloaded ? const Color(0xFF10B981) : Colors.white70,
-                size: 21,
-              ),
-              tooltip: isDownloaded ? '已下载到本地' : '下载',
-              onPressed: () async {
+              action(
+                  isFav
+                      ? Icons.favorite_rounded
+                      : Icons.favorite_border_rounded,
+                  isFav ? '取消收藏' : '添加收藏',
+                  () => _toggleGalleryFavorite(post),
+                  active: isFav),
+              action(
+                  isDownloaded
+                      ? Icons.check_circle_rounded
+                      : Icons.download_rounded,
+                  isDownloaded ? '已下载到本地' : '下载', () async {
                 if (isDownloaded) return;
-                final res = await context
+                final result = await context
                     .read<BaseDownloadNotifier>()
                     .enqueueDownload(post);
-                if (res == EnqueueResult.failed && mounted) {
+                if (result == EnqueueResult.failed && mounted) {
                   _showToast('加入下载队列失败');
                 }
-              },
-            ),
-          ),
-          const SizedBox(width: 4),
+              }),
+              if (!compact)
+                action(Icons.info_outline_rounded, '查看详情 (I)',
+                    () => _handleInfoTap(post),
+                    active: _tabletDetailOpen),
+              PopupMenuButton<String>(
+                icon: const Icon(Icons.more_vert_rounded,
+                    color: Colors.white, size: 21),
+                onSelected: (value) async {
+                  final postIdInt = int.tryParse(postIdStr) ?? 0;
+                  final canonicalPost = SourceUrlResolver.canonicalPostUrl(
+                    siteId: siteId,
+                    postId: postIdInt,
+                  );
+                  final origUrl = _getOrigUrl(post);
 
-          // 4. 精简三点菜单（含明确的分享当前帖子功能）
-          Material(
-            color: Colors.black38,
-            shape: const CircleBorder(),
-            clipBehavior: Clip.antiAlias,
-            child: PopupMenuButton<String>(
-              icon: const Icon(
-                Icons.more_vert_rounded,
-                color: Colors.white,
-                size: 20,
+                  switch (value) {
+                    case 'up':
+                    case 'down':
+                      await _voteGalleryPost(post, value == 'up' ? 1 : -1);
+                      break;
+                    case 'share_post':
+                      final shareText = SourceUrlResolver.formatShareText(
+                        postId: postIdInt,
+                        canonicalPostUrl: canonicalPost,
+                        fallbackUrl: origUrl,
+                      );
+                      final localPath = (post['local_file_path'] ??
+                              post['localPath'] ??
+                              post['local_path'])
+                          ?.toString();
+                      await showShareOptionsSheet(
+                        context: context,
+                        shareText: shareText,
+                        subject: 'POST #$postIdInt',
+                        linkToCopy:
+                            canonicalPost.isNotEmpty ? canonicalPost : origUrl,
+                        localFilePath: localPath,
+                      );
+                      break;
+                    case 'copy_share_post':
+                      final shareText = SourceUrlResolver.formatShareText(
+                        postId: postIdInt,
+                        canonicalPostUrl: canonicalPost,
+                        fallbackUrl: origUrl,
+                      );
+                      _copyToClipboard(shareText, '分享内容');
+                      break;
+                    case 'info':
+                      _handleInfoTap(post);
+                      break;
+                    case 'copy_image_url':
+                      _copyToClipboard(origUrl, '原图链接');
+                      break;
+                    case 'browser':
+                      final sourceFallback =
+                          SourceUrlResolver.normalizeDisplaySource(
+                        post['source'] as String?,
+                      );
+                      final target = canonicalPost.isNotEmpty
+                          ? canonicalPost
+                          : (sourceFallback.isNotEmpty
+                              ? sourceFallback
+                              : origUrl);
+                      _openInBrowser(target);
+                      break;
+                  }
+                },
+                itemBuilder: (context) => [
+                  for (final item in [
+                    if (compact && canVote) ...[
+                      ('up', Icons.thumb_up_outlined, up),
+                      ('down', Icons.thumb_down_outlined, down),
+                    ],
+                    ('share_post', Icons.share_outlined, '分享当前帖子'),
+                    ('copy_share_post', Icons.copy_all_rounded, '复制分享内容'),
+                    ('copy_image_url', Icons.link_rounded, '复制原图链接'),
+                    if (compact) ('info', Icons.info_outline_rounded, '查看详情'),
+                    ('browser', Icons.open_in_browser_rounded, '在浏览器中打开'),
+                  ])
+                    PopupMenuItem(
+                        value: item.$1,
+                        child: Row(mainAxisSize: MainAxisSize.min, children: [
+                          Icon(item.$2, size: 18),
+                          const SizedBox(width: 12),
+                          Text(item.$3),
+                        ])),
+                ],
               ),
-              color: const Color(0xFF1E212B),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(14),
-              ),
-              onSelected: (value) async {
-                final postIdInt = int.tryParse(postIdStr) ?? 0;
-                final canonicalPost = SourceUrlResolver.canonicalPostUrl(
-                  siteId: siteId,
-                  postId: postIdInt,
-                );
-                final origUrl = _getOrigUrl(post);
-
-                switch (value) {
-                  case 'share_post':
-                    final shareText = SourceUrlResolver.formatShareText(
-                      postId: postIdInt,
-                      canonicalPostUrl: canonicalPost,
-                      fallbackUrl: origUrl,
-                    );
-                    final localPath = (post['local_file_path'] ??
-                            post['localPath'] ??
-                            post['local_path'])
-                        ?.toString();
-                    await showShareOptionsSheet(
-                      context: context,
-                      shareText: shareText,
-                      subject: 'POST #$postIdInt',
-                      linkToCopy:
-                          canonicalPost.isNotEmpty ? canonicalPost : origUrl,
-                      localFilePath: localPath,
-                    );
-                    break;
-                  case 'copy_share_post':
-                    final shareText = SourceUrlResolver.formatShareText(
-                      postId: postIdInt,
-                      canonicalPostUrl: canonicalPost,
-                      fallbackUrl: origUrl,
-                    );
-                    _copyToClipboard(shareText, '分享内容');
-                    break;
-                  case 'info':
-                    _handleInfoTap(post);
-                    break;
-                  case 'copy_image_url':
-                    _copyToClipboard(origUrl, '原图链接');
-                    break;
-                  case 'browser':
-                    final sourceFallback = SourceUrlResolver.normalizeDisplaySource(
-                      post['source'] as String?,
-                    );
-                    final target = canonicalPost.isNotEmpty
-                        ? canonicalPost
-                        : (sourceFallback.isNotEmpty ? sourceFallback : origUrl);
-                    _openInBrowser(target);
-                    break;
-                }
-              },
-              itemBuilder: (context) => const [
-                PopupMenuItem(
-                  value: 'share_post',
-                  child: Row(
-                    children: [
-                      Icon(Icons.share_outlined, size: 18, color: Colors.white70),
-                      SizedBox(width: 10),
-                      Text('分享当前帖子', style: TextStyle(color: Colors.white)),
-                    ],
-                  ),
-                ),
-                PopupMenuItem(
-                  value: 'copy_share_post',
-                  child: Row(
-                    children: [
-                      Icon(Icons.copy_all_rounded, size: 18, color: Colors.white70),
-                      SizedBox(width: 10),
-                      Text('复制分享内容', style: TextStyle(color: Colors.white)),
-                    ],
-                  ),
-                ),
-                PopupMenuItem(
-                  value: 'copy_image_url',
-                  child: Row(
-                    children: [
-                      Icon(Icons.link_rounded, size: 18, color: Colors.white70),
-                      SizedBox(width: 10),
-                      Text('复制原图链接', style: TextStyle(color: Colors.white)),
-                    ],
-                  ),
-                ),
-                PopupMenuItem(
-                  value: 'info',
-                  child: Row(
-                    children: [
-                      Icon(Icons.info_outline_rounded, size: 18, color: Colors.white70),
-                      SizedBox(width: 10),
-                      Text('查看详情', style: TextStyle(color: Colors.white)),
-                    ],
-                  ),
-                ),
-                PopupMenuItem(
-                  value: 'browser',
-                  child: Row(
-                    children: [
-                      Icon(Icons.open_in_browser_rounded, size: 18, color: Colors.white70),
-                      SizedBox(width: 10),
-                      Text('在浏览器中打开', style: TextStyle(color: Colors.white)),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
+            ],
+          )),
     );
   }
 
@@ -1659,153 +1591,152 @@ class _PostDetailBody extends StatelessWidget {
         controller: scrollController,
         padding: const EdgeInsets.fromLTRB(20, 12, 20, 32),
         children: [
-        if (isSheet) ...[
-          // Drag handle
-          Center(
-            child: Container(
-              width: 44,
-              height: 5,
-              decoration: BoxDecoration(
-                color: cs.onSurfaceVariant.withValues(alpha: 0.35),
-                borderRadius: BorderRadius.circular(3),
+          if (isSheet) ...[
+            // Drag handle
+            Center(
+              child: Container(
+                width: 44,
+                height: 5,
+                decoration: BoxDecoration(
+                  color: cs.onSurfaceVariant.withValues(alpha: 0.35),
+                  borderRadius: BorderRadius.circular(3),
+                ),
               ),
             ),
-          ),
-          const SizedBox(height: 16),
-        ],
+            const SizedBox(height: 16),
+          ],
 
-        // Header row: Post ID & Rating chip & Optional close button
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                'POST #$postId',
-                style: TextStyle(
-                  fontSize: 18,
-                  fontWeight: FontWeight.bold,
-                  color: cs.onSurface,
+          // Header row: Post ID & Rating chip & Optional close button
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  'POST #$postId',
+                  style: TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.bold,
+                    color: cs.onSurface,
+                  ),
                 ),
               ),
-            ),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-              decoration: BoxDecoration(
-                color: cs.surfaceContainerHighest,
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: Text(
-                ratingLabel,
-                style: TextStyle(
-                  color: cs.onSurfaceVariant,
-                  fontSize: 12,
-                  fontWeight: FontWeight.w500,
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: cs.surfaceContainerHighest,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  ratingLabel,
+                  style: TextStyle(
+                    color: cs.onSurfaceVariant,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w500,
+                  ),
                 ),
               ),
-            ),
-            if (!isSheet && onClose != null) ...[
-              const SizedBox(width: 8),
-              IconButton(
-                icon: const Icon(Icons.close_rounded, size: 20),
-                tooltip: '关闭',
-                onPressed: onClose,
-              ),
+              if (!isSheet && onClose != null) ...[
+                const SizedBox(width: 8),
+                IconButton(
+                  icon: const Icon(Icons.close_rounded, size: 20),
+                  tooltip: '关闭',
+                  onPressed: onClose,
+                ),
+              ],
             ],
-          ],
-        ),
-        const SizedBox(height: 12),
-
-        // Clean unified metrics（严格区分作者与上传者）
-        Wrap(
-          spacing: 12,
-          runSpacing: 6,
-          children: [
-            if (resStr.isNotEmpty)
-              _buildMetricText(context, '分辨率', resStr),
-            if (sizeStr.isNotEmpty)
-              _buildMetricText(context, '大小',
-                  extStr.isNotEmpty ? '$sizeStr ($extStr)' : sizeStr),
-            if (artistStr.isNotEmpty)
-              _buildMetricText(context, '作者', artistStr),
-            if (uploaderStr.isNotEmpty)
-              _buildMetricText(context, '上传者', uploaderStr),
-            if (timeStr.isNotEmpty)
-              _buildMetricText(context, '时间', timeStr),
-          ],
-        ),
-
-        if (hasChildren) ...[
+          ),
           const SizedBox(height: 12),
-          OutlinedButton.icon(
-            style: OutlinedButton.styleFrom(
-              padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 12),
-              shape: RoundedRectangleBorder(
+
+          // Clean unified metrics（严格区分作者与上传者）
+          Wrap(
+            spacing: 12,
+            runSpacing: 6,
+            children: [
+              if (resStr.isNotEmpty) _buildMetricText(context, '分辨率', resStr),
+              if (sizeStr.isNotEmpty)
+                _buildMetricText(context, '大小',
+                    extStr.isNotEmpty ? '$sizeStr ($extStr)' : sizeStr),
+              if (artistStr.isNotEmpty)
+                _buildMetricText(context, '作者', artistStr),
+              if (uploaderStr.isNotEmpty)
+                _buildMetricText(context, '上传者', uploaderStr),
+              if (timeStr.isNotEmpty) _buildMetricText(context, '时间', timeStr),
+            ],
+          ),
+
+          if (hasChildren) ...[
+            const SizedBox(height: 12),
+            OutlinedButton.icon(
+              style: OutlinedButton.styleFrom(
+                padding:
+                    const EdgeInsets.symmetric(vertical: 8, horizontal: 12),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(10),
+                ),
+              ),
+              icon: const Icon(Icons.collections_bookmark_rounded, size: 16),
+              label: const Text('关联图组', style: TextStyle(fontSize: 13)),
+              onPressed: () {
+                Navigator.of(context).push(
+                  SakuraPageRoute(
+                    builder: (_) => GroupPostsScreen(parentPost: post),
+                  ),
+                );
+              },
+            ),
+          ],
+
+          if (canonicalPost.isNotEmpty || normalizedSources.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: cs.surfaceContainerLow,
                 borderRadius: BorderRadius.circular(10),
               ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (canonicalPost.isNotEmpty)
+                    _buildCopyableLinkRow(context, '帖子链接', canonicalPost),
+                  for (final src in normalizedSources)
+                    _buildCopyableLinkRow(context, '作品来源', src),
+                ],
+              ),
             ),
-            icon: const Icon(Icons.collections_bookmark_rounded, size: 16),
-            label: const Text('关联图组', style: TextStyle(fontSize: 13)),
-            onPressed: () {
-              Navigator.of(context).push(
-                SakuraPageRoute(
-                  builder: (_) => GroupPostsScreen(parentPost: post),
-                ),
-              );
-            },
-          ),
-        ],
+          ],
 
-        if (canonicalPost.isNotEmpty || normalizedSources.isNotEmpty) ...[
+          const SizedBox(height: 14),
+          const Divider(height: 1),
           const SizedBox(height: 12),
-          Container(
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(
-              color: cs.surfaceContainerLow,
-              borderRadius: BorderRadius.circular(10),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                if (canonicalPost.isNotEmpty)
-                  _buildCopyableLinkRow(context, '帖子链接', canonicalPost),
-                for (final src in normalizedSources)
-                  _buildCopyableLinkRow(context, '作品来源', src),
-              ],
-            ),
+
+          // 严格顺序：原作 -> 角色 -> 作者 -> 常规标签
+          _buildTagSection(
+            context,
+            icon: Icons.movie_outlined,
+            title: '原作',
+            tags: tagsMap['copyright']!,
+          ),
+          _buildTagSection(
+            context,
+            icon: Icons.person_outline,
+            title: '角色',
+            tags: tagsMap['character']!,
+          ),
+          _buildTagSection(
+            context,
+            icon: Icons.palette_outlined,
+            title: '作者',
+            tags: tagsMap['artist']!,
+          ),
+          _buildTagSection(
+            context,
+            icon: Icons.label_outline,
+            title: '标签',
+            tags: tagsMap['general']!,
           ),
         ],
-
-        const SizedBox(height: 14),
-        const Divider(height: 1),
-        const SizedBox(height: 12),
-
-        // 严格顺序：原作 -> 角色 -> 作者 -> 常规标签
-        _buildTagSection(
-          context,
-          icon: Icons.movie_outlined,
-          title: '原作',
-          tags: tagsMap['copyright']!,
-        ),
-        _buildTagSection(
-          context,
-          icon: Icons.person_outline,
-          title: '角色',
-          tags: tagsMap['character']!,
-        ),
-        _buildTagSection(
-          context,
-          icon: Icons.palette_outlined,
-          title: '作者',
-          tags: tagsMap['artist']!,
-        ),
-        _buildTagSection(
-          context,
-          icon: Icons.label_outline,
-          title: '标签',
-          tags: tagsMap['general']!,
-        ),
-      ],
-    ),
-  );
+      ),
+    );
   }
 
   Widget _buildCopyableLinkRow(

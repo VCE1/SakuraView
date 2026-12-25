@@ -93,18 +93,17 @@ enum GridSizePreset {
 
   /// 根据当前可视宽度与横竖屏方向计算网格列数。
   int calcColumns(double width, {required bool isLandscape}) {
-    switch (this) {
-      case GridSizePreset.large:
-        return (width / 260.0).floor().clamp(1, 5);
-      case GridSizePreset.standard:
-        return (width / (isLandscape ? 172.0 : 180.0)).floor().clamp(2, 7);
-      case GridSizePreset.compact:
-        return (width / 136.0).floor().clamp(3, 8);
-    }
+    // Preserve familiar phone densities, then grow with the actual pane on PC.
+    return switch (this) {
+      GridSizePreset.large => (width / 298).floor().clamp(1, 10),
+      GridSizePreset.standard =>
+        (width / (isLandscape ? 214 : 188)).round().clamp(2, 15),
+      GridSizePreset.compact => (width / 148).round().clamp(3, 20),
+    };
   }
 }
 
-/// 首页底部悬浮导航栏显示策略。
+/// 手机底部导航栏显示策略。
 enum FloatingNavMode {
   auto('自动显隐'),
   always('常驻显示'),
@@ -323,8 +322,7 @@ class SettingsService {
             p.join(androidRoot, 'DCIM', 'SakuraView'),
           );
         case DownloadStoragePreset.appPrivate:
-          final extDir =
-              await getExternalStorageDirectory() ??
+          final extDir = await getExternalStorageDirectory() ??
               await getApplicationDocumentsDirectory();
           return _ensureDirectoryWithFallback(
             p.join(extDir.path, 'Pictures', 'SakuraView'),
@@ -347,7 +345,8 @@ class SettingsService {
         case DownloadStoragePreset.publicDownloads:
         case DownloadStoragePreset.publicDcim:
           final docDir = await getApplicationDocumentsDirectory();
-          return _ensureDirectoryWithFallback(p.join(docDir.path, 'SakuraView'));
+          return _ensureDirectoryWithFallback(
+              p.join(docDir.path, 'SakuraView'));
         case DownloadStoragePreset.appPrivate:
           final supportDir = await getApplicationSupportDirectory();
           return _ensureDirectoryWithFallback(
@@ -360,7 +359,8 @@ class SettingsService {
             return _ensureDirectoryWithFallback(saved.trim());
           }
           final docDir = await getApplicationDocumentsDirectory();
-          return _ensureDirectoryWithFallback(p.join(docDir.path, 'SakuraView'));
+          return _ensureDirectoryWithFallback(
+              p.join(docDir.path, 'SakuraView'));
       }
     }
 
@@ -369,8 +369,7 @@ class SettingsService {
       case DownloadStoragePreset.publicPictures:
       case DownloadStoragePreset.publicDownloads:
       case DownloadStoragePreset.publicDcim:
-        final dlDir =
-            await getDownloadsDirectory() ??
+        final dlDir = await getDownloadsDirectory() ??
             await getApplicationDocumentsDirectory();
         return _ensureDirectoryWithFallback(p.join(dlDir.path, 'SakuraView'));
       case DownloadStoragePreset.appPrivate:
@@ -384,8 +383,7 @@ class SettingsService {
         if (saved != null && saved.trim().isNotEmpty) {
           return _ensureDirectoryWithFallback(saved.trim());
         }
-        final dlDir =
-            await getDownloadsDirectory() ??
+        final dlDir = await getDownloadsDirectory() ??
             await getApplicationDocumentsDirectory();
         return _ensureDirectoryWithFallback(p.join(dlDir.path, 'SakuraView'));
     }

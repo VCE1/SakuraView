@@ -22,15 +22,89 @@ import 'package:vce1_sakuraview/widgets/common/search_results_page.dart';
 import 'package:vce1_sakuraview/widgets/common/share_options_sheet.dart';
 import 'package:vce1_sakuraview/widgets/common/tag_action_sheet.dart';
 
-/// 作品详情页：严格与「全屏图片浏览器」分离。
-///
-/// 职责：
-/// - 展示 `POST #<id>` 头部、完整未裁切预览图（自适应超长/超宽图，点按进入独立看图器）；
-/// - 展示收藏、下载（遵循设置画质）、系统分享动作栏；
-/// - 严格按「原作 -> 角色 -> 作者 -> 常规标签」分类展示标签；
-/// - 严格区分「上传者 (Uploader)」与「作者 (Artist)」，规范化 Pixiv 等来源链接与未知分级。
+/// Take a stable snapshot so pagination, unfavoriting, or refreshing behind the
+/// viewer cannot silently move the selected artwork to another index.
+Future<void> openPostSequence(
+    BuildContext context, List<Map<String, dynamic>> items, int index,
+    {ValueChanged<String>? onTagTap, bool preview = false}) async {
+  if (index < 0 || index >= items.length) return;
+  final posts =
+      items.map((p) => Map<String, dynamic>.of(p)).toList(growable: false);
+  if (preview) {
+    final tag = await _showGallery(context, posts, index);
+    if (!context.mounted || tag == null || tag.isEmpty) return;
+    if (onTagTap != null) {
+      onTagTap(tag);
+    } else {
+      await Navigator.of(context)
+          .push(SakuraPageRoute(builder: (_) => SearchResultsPage(query: tag)));
+    }
+    return;
+  }
+  await Navigator.of(context).push(SakuraPageRoute(
+      builder: (_) =>
+          _PostSequence(posts: posts, initial: index, onTagTap: onTagTap)));
+}
+
+Future<String?> _showGallery(
+    BuildContext context, List<Map<String, dynamic>> posts, int initial,
+    {ValueChanged<int>? onPageChanged}) {
+  return Navigator.of(context).push<String>(PageRouteBuilder<String>(
+    opaque: false,
+    transitionDuration: const Duration(milliseconds: 160),
+    reverseTransitionDuration: const Duration(milliseconds: 130),
+    pageBuilder: (_, animation, secondaryAnimation) => SakuraPhotoGalleryViewer(
+        posts: posts,
+        initialIndex: initial,
+        onPageChanged: onPageChanged,
+        isLocal: posts.every((p) => p['is_local_file'] == true)),
+    transitionsBuilder: (_, animation, secondaryAnimation, child) =>
+        FadeTransition(opacity: animation, child: child),
+  ));
+}
+
+class _PostSequence extends StatefulWidget {
+  const _PostSequence(
+      {required this.posts, required this.initial, this.onTagTap});
+  final List<Map<String, dynamic>> posts;
+  final int initial;
+  final ValueChanged<String>? onTagTap;
+
+  @override
+  State<_PostSequence> createState() => _PostSequenceState();
+}
+
+class _PostSequenceState extends State<_PostSequence> {
+  late int _index = widget.initial;
+
+  @override
+  Widget build(BuildContext context) {
+    final item = widget.posts[_index];
+    return PostDetailPage(
+      // Replace only the detail state. An earlier post's async metadata, vote
+      // or group lookup must never be applied to the next post.
+      key: ValueKey(_index), postData: item,
+      siteName: (item['site_id'] ?? item['site'])?.toString(),
+      onTagTap: widget.onTagTap,
+      sequence: widget.posts,
+      position: _index,
+      onMove: (index) {
+        if (mounted &&
+            index != _index &&
+            index >= 0 &&
+            index < widget.posts.length) {
+          setState(() => _index = index);
+        }
+      },
+    );
+  }
+}
+
 class PostDetailPage extends StatefulWidget {
   final Map<String, dynamic> postData;
+  final List<Map<String, dynamic>>? sequence;
+  final int position;
+  final ValueChanged<int>? onMove;
   final String? siteName;
   final ValueChanged<String>? onTagTap;
 
@@ -38,6 +112,9 @@ class PostDetailPage extends StatefulWidget {
     super.key,
     required this.postData,
     this.siteName,
+    this.sequence,
+    this.position = 0,
+    this.onMove,
     this.onTagTap,
   });
 
@@ -78,7 +155,8 @@ class _PostDetailPageState extends State<PostDetailPage> {
     final post = Post.fromMap(_postMap);
     if (post.id <= 0) return;
     try {
-      final adapter = context.read<SiteConfigProvider>().adapterFor(_effectiveSiteId);
+      final adapter =
+          context.read<SiteConfigProvider>().adapterFor(_effectiveSiteId);
       if (!adapter.descriptor.capabilities.supportsVoting ||
           !adapter.hasWriteCredentials) {
         return;
@@ -231,7 +309,8 @@ class _PostDetailPageState extends State<PostDetailPage> {
       final adapter = siteProvider.adapterFor(_effectiveSiteId);
       final fetched = await adapter.fetchGroupPosts(_postMap);
 
-      final isOrderedPool = currentPost.poolId != null && currentPost.poolId! > 0;
+      final isOrderedPool =
+          currentPost.poolId != null && currentPost.poolId! > 0;
       final List<Map<String, dynamic>> ordered;
 
       if (isOrderedPool) {
@@ -343,15 +422,14 @@ class _PostDetailPageState extends State<PostDetailPage> {
       if (!mounted || detail == null) return;
 
       final detailMap = detail.toApiMap(siteName: adapter.sourceId);
-      final hasDetailCategories =
-          (detailMap['artist_tags'] is List &&
-                  (detailMap['artist_tags'] as List).isNotEmpty) ||
-              (detailMap['character_tags'] is List &&
-                  (detailMap['character_tags'] as List).isNotEmpty) ||
-              (detailMap['copyright_tags'] is List &&
-                  (detailMap['copyright_tags'] as List).isNotEmpty) ||
-              (detailMap['meta_tags'] is List &&
-                  (detailMap['meta_tags'] as List).isNotEmpty);
+      final hasDetailCategories = (detailMap['artist_tags'] is List &&
+              (detailMap['artist_tags'] as List).isNotEmpty) ||
+          (detailMap['character_tags'] is List &&
+              (detailMap['character_tags'] as List).isNotEmpty) ||
+          (detailMap['copyright_tags'] is List &&
+              (detailMap['copyright_tags'] as List).isNotEmpty) ||
+          (detailMap['meta_tags'] is List &&
+              (detailMap['meta_tags'] as List).isNotEmpty);
 
       setState(() {
         final merged = Map<String, dynamic>.from(_postMap);
@@ -544,26 +622,38 @@ class _PostDetailPageState extends State<PostDetailPage> {
   }
 
   Future<void> _openImageViewer(Post post) async {
-    final selectedTag = await Navigator.of(context).push<String>(
-      PageRouteBuilder<String>(
-        opaque: false,
-        transitionDuration: const Duration(milliseconds: 220),
-        reverseTransitionDuration: const Duration(milliseconds: 180),
-        pageBuilder: (context, animation, secondaryAnimation) {
-          return SakuraPhotoGalleryViewer(
-            posts: [_postMap],
-            initialIndex: 0,
-            isLocal: post.isLocalFile,
-          );
-        },
-        transitionsBuilder: (context, animation, secondaryAnimation, child) {
-          return FadeTransition(opacity: animation, child: child);
-        },
-      ),
-    );
-    if (selectedTag != null && selectedTag.isNotEmpty && mounted) {
+    final posts = widget.sequence ?? [_postMap];
+    posts[widget.position] = _postMap;
+    var position = widget.position;
+    final selectedTag = await _showGallery(context, posts, position,
+        onPageChanged: (i) => position = i);
+    if (!mounted) return;
+    if (position != widget.position) widget.onMove?.call(position);
+    if (selectedTag != null && selectedTag.isNotEmpty) {
       _handleTagSelected(selectedTag);
     }
+  }
+
+  void _step(int delta) => widget.onMove?.call(widget.position + delta);
+
+  List<Widget> _paging() {
+    final total = widget.sequence?.length ?? 0;
+    if (total < 2) return [];
+    return [
+      IconButton(
+          tooltip: '上一张',
+          onPressed: widget.position > 0 ? () => _step(-1) : null,
+          icon: const Icon(Icons.chevron_left_rounded)),
+      Text('${widget.position + 1} / $total',
+          style: Theme.of(context)
+              .textTheme
+              .labelMedium
+              ?.copyWith(fontFeatures: const [FontFeature.tabularFigures()])),
+      IconButton(
+          tooltip: '下一张',
+          onPressed: widget.position < total - 1 ? () => _step(1) : null,
+          icon: const Icon(Icons.chevron_right_rounded)),
+    ];
   }
 
   String _resolveSiteDisplayName(String siteId) {
@@ -586,6 +676,17 @@ class _PostDetailPageState extends State<PostDetailPage> {
 
     return CallbackShortcuts(
       bindings: {
+        if (widget.sequence != null) ...{
+          const SingleActivator(LogicalKeyboardKey.arrowLeft): () => _step(-1),
+          const SingleActivator(LogicalKeyboardKey.arrowRight): () => _step(1),
+        },
+        const SingleActivator(LogicalKeyboardKey.space): () =>
+            _openImageViewer(post),
+        const SingleActivator(LogicalKeyboardKey.keyF): () {
+          if (!_isTogglingFavorite) _handleToggleFavorite();
+        },
+        const SingleActivator(LogicalKeyboardKey.keyD, control: true):
+            _downloadCurrentPost,
         const SingleActivator(LogicalKeyboardKey.escape): () =>
             Navigator.of(context).maybePop(),
       },
@@ -594,216 +695,203 @@ class _PostDetailPageState extends State<PostDetailPage> {
         child: PopScope(
           canPop: true,
           child: Scaffold(
-        backgroundColor: cs.surface,
-        appBar: AppBar(
-          leading: IconButton(
-            icon: const Icon(Icons.arrow_back_rounded),
-            tooltip: '返回',
-            onPressed: () => Navigator.of(context).maybePop(),
-          ),
-          titleSpacing: 4,
-          title: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 4),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  'POST #${post.id}',
-                  style: theme.textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 0.3,
-                  ),
-                ),
-                Text(
-                  descriptor?.name ?? post.effectiveSiteId,
-                  style: theme.textTheme.labelSmall?.copyWith(
-                    color: cs.onSurfaceVariant,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            if (_isEnriching)
-              const Padding(
-                padding: EdgeInsets.only(right: 8),
-                child: SizedBox(
-                  width: 16,
-                  height: 16,
-                  child: CircularProgressIndicator(strokeWidth: 2),
+            backgroundColor: cs.surface,
+            appBar: AppBar(
+              leading: IconButton(
+                icon: const Icon(Icons.arrow_back_rounded),
+                tooltip: '返回',
+                onPressed: () => Navigator.of(context).maybePop(),
+              ),
+              titleSpacing: 4,
+              title: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      'POST #${post.id}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0.3,
+                      ),
+                    ),
+                    Text(
+                      descriptor?.name ?? post.effectiveSiteId,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
                 ),
               ),
-            PopupMenuButton<String>(
-              icon: const Icon(Icons.more_vert_rounded),
-              onSelected: (value) async {
-                switch (value) {
-                  case 'share':
-                    await _shareCurrentPost(post, postUrl);
-                    break;
-                  case 'copy_link':
-                    final urlToCopy =
-                        postUrl.isNotEmpty ? postUrl : post.originalUrl;
-                    await Clipboard.setData(ClipboardData(text: urlToCopy));
-                    if (context.mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('已复制帖子链接')),
-                      );
-                    }
-                    break;
-                  case 'browser':
-                    final target =
-                        postUrl.isNotEmpty ? postUrl : post.originalUrl;
-                    await _openUrl(target);
-                    break;
-                }
-              },
-              itemBuilder: (_) => const [
-                PopupMenuItem(
-                  value: 'share',
-                  child: Text('分享当前帖子'),
-                ),
-                PopupMenuItem(
-                  value: 'copy_link',
-                  child: Text('复制帖子链接'),
-                ),
-                PopupMenuItem(
-                  value: 'browser',
-                  child: Text('在浏览器打开'),
-                ),
-              ],
-            ),
-            const SizedBox(width: 4),
-          ],
-        ),
-        body: LayoutBuilder(
-          builder: (context, constraints) {
-            final isWideLayout = constraints.maxWidth >= 780;
-            final caps = descriptor?.capabilities;
-            final showVoteStrip = caps?.supportsVoting ?? false;
-
-            if (isWideLayout) {
-              final horizontalGap = 20.0;
-              final usableWidth =
-                  (constraints.maxWidth - 48).clamp(320.0, 1280.0);
-              final leftPaneWidth =
-                  (usableWidth - horizontalGap) * 0.56;
-              final maxRightHeight = constraints.maxHeight;
-
-              return Center(
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 1320),
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(24, 12, 24, 16),
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Expanded(
-                          flex: 6,
-                          child: SizedBox(
-                            height: maxRightHeight - 28,
-                            child: SingleChildScrollView(
-                              child: _buildPreviewCard(
-                                context,
-                                post,
-                                availableWidthOverride: leftPaneWidth,
-                                maxHeightOverride:
-                                    (constraints.maxHeight * 0.84)
-                                        .clamp(280.0, 820.0),
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 20),
-                        Expanded(
-                          flex: 5,
-                          child: SizedBox(
-                            height: maxRightHeight - 28,
-                            child: SingleChildScrollView(
-                              controller: _scrollController,
-                              padding: const EdgeInsets.only(bottom: 16),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: [
-                                  _buildActionBar(
-                                    context,
-                                    post,
-                                    postUrl,
-                                    showVoteStrip: showVoteStrip,
-                                  ),
-                                  const SizedBox(height: 18),
-                                  _buildTagsSection(context, post),
-                                  const SizedBox(height: 18),
-                                  _buildMetadataSection(
-                                    context,
-                                    post,
-                                    postUrl,
-                                    descriptor?.name,
-                                  ),
-                                  if (_hasGroup(post) ||
-                                      _groupPosts.length > 1) ...[
-                                    const SizedBox(height: 18),
-                                    _buildRelatedGroupSection(context, post),
-                                  ],
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
+              actions: [
+                if (MediaQuery.sizeOf(context).width >= 420) ..._paging(),
+                if (MediaQuery.sizeOf(context).width >= 600)
+                  IconButton(
+                      tooltip: '查看大图 (Space)',
+                      onPressed: () => _openImageViewer(post),
+                      icon: const Icon(Icons.open_in_full, size: 19)),
+                if (_isEnriching)
+                  const Padding(
+                    padding: EdgeInsets.only(right: 8),
+                    child: SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
                     ),
                   ),
+                PopupMenuButton<String>(
+                  icon: const Icon(Icons.more_vert_rounded),
+                  onSelected: (value) async {
+                    switch (value) {
+                      case 'share':
+                        await _shareCurrentPost(post, postUrl);
+                        break;
+                      case 'copy_link':
+                        final urlToCopy =
+                            postUrl.isNotEmpty ? postUrl : post.originalUrl;
+                        await Clipboard.setData(ClipboardData(text: urlToCopy));
+                        if (context.mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('已复制帖子链接')),
+                          );
+                        }
+                        break;
+                      case 'browser':
+                        final target =
+                            postUrl.isNotEmpty ? postUrl : post.originalUrl;
+                        await _openUrl(target);
+                        break;
+                    }
+                  },
+                  itemBuilder: (_) => const [
+                    PopupMenuItem(
+                      value: 'share',
+                      child: Text('分享当前帖子'),
+                    ),
+                    PopupMenuItem(
+                      value: 'copy_link',
+                      child: Text('复制帖子链接'),
+                    ),
+                    PopupMenuItem(
+                      value: 'browser',
+                      child: Text('在浏览器打开'),
+                    ),
+                  ],
                 ),
-              );
-            }
+                const SizedBox(width: 4),
+              ],
+            ),
+            body: LayoutBuilder(
+              builder: (context, constraints) {
+                final isWideLayout = constraints.maxWidth >= 780;
+                final caps = descriptor?.capabilities;
+                final showVoteStrip = caps?.supportsVoting ?? false;
 
-            return SingleChildScrollView(
-              controller: _scrollController,
-              padding: const EdgeInsets.fromLTRB(8, 6, 8, 28),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  _buildPreviewCard(
-                    context,
-                    post,
-                    availableWidthOverride: constraints.maxWidth - 16,
-                  ),
-                  const SizedBox(height: 14),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 6),
-                    child: Column(
+                if (isWideLayout) {
+                  final panelWidth =
+                      (constraints.maxWidth * .31).clamp(334.0, 418.0);
+                  return Row(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        _buildActionBar(
-                          context,
-                          post,
-                          postUrl,
-                          showVoteStrip: showVoteStrip,
+                        Expanded(
+                            child: ColoredBox(
+                          color: cs.surfaceContainerLowest,
+                          child: Padding(
+                              padding: const EdgeInsets.all(16),
+                              child: LayoutBuilder(
+                                  builder: (_, pane) => _buildPreviewCard(
+                                      context, post,
+                                      availableWidthOverride: pane.maxWidth,
+                                      maxHeightOverride: pane.maxHeight
+                                          .clamp(180.0, 4096.0)))),
+                        )),
+                        const VerticalDivider(),
+                        SizedBox(
+                            width: panelWidth,
+                            child: Column(children: [
+                              Padding(
+                                  padding:
+                                      const EdgeInsets.fromLTRB(16, 16, 16, 12),
+                                  child: _buildActionBar(context, post, postUrl,
+                                      showVoteStrip: showVoteStrip)),
+                              const Divider(),
+                              Expanded(
+                                  child: SingleChildScrollView(
+                                controller: _scrollController,
+                                padding: const EdgeInsets.all(18),
+                                child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.stretch,
+                                    children: [
+                                      _buildTagsSection(context, post),
+                                      const SizedBox(height: 20),
+                                      _buildMetadataSection(context, post,
+                                          postUrl, descriptor?.name),
+                                      if (_hasGroup(post) ||
+                                          _groupPosts.length > 1) ...[
+                                        const SizedBox(height: 20),
+                                        _buildRelatedGroupSection(
+                                            context, post),
+                                      ],
+                                    ]),
+                              )),
+                            ])),
+                      ]);
+                }
+
+                return SingleChildScrollView(
+                  controller: _scrollController,
+                  padding: const EdgeInsets.fromLTRB(8, 6, 8, 28),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      _buildPreviewCard(
+                        context,
+                        post,
+                        availableWidthOverride: constraints.maxWidth - 16,
+                      ),
+                      const SizedBox(height: 14),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            _buildActionBar(
+                              context,
+                              post,
+                              postUrl,
+                              showVoteStrip: showVoteStrip,
+                            ),
+                            const SizedBox(height: 18),
+                            _buildTagsSection(context, post),
+                            const SizedBox(height: 18),
+                            _buildMetadataSection(
+                              context,
+                              post,
+                              postUrl,
+                              descriptor?.name,
+                            ),
+                            if (_hasGroup(post) || _groupPosts.length > 1) ...[
+                              const SizedBox(height: 18),
+                              _buildRelatedGroupSection(context, post),
+                            ],
+                          ],
                         ),
-                        const SizedBox(height: 18),
-                        _buildTagsSection(context, post),
-                        const SizedBox(height: 18),
-                        _buildMetadataSection(
-                          context,
-                          post,
-                          postUrl,
-                          descriptor?.name,
-                        ),
-                        if (_hasGroup(post) || _groupPosts.length > 1) ...[
-                          const SizedBox(height: 18),
-                          _buildRelatedGroupSection(context, post),
-                        ],
-                      ],
-                    ),
+                      ),
+                    ],
                   ),
-                ],
-              ),
-            );
-          },
-        ),
+                );
+              },
+            ),
+          ),
         ),
       ),
-    ),
     );
   }
 
@@ -813,16 +901,14 @@ class _PostDetailPageState extends State<PostDetailPage> {
     double? availableWidthOverride,
     double? maxHeightOverride,
   }) {
-    final theme = Theme.of(context);
-    final cs = theme.colorScheme;
     final screenSize = MediaQuery.sizeOf(context);
     final hasKnownDims = post.width > 0 && post.height > 0;
     final rawRatio = hasKnownDims ? post.width / post.height : 1.0;
 
     final maxPreviewHeight =
         maxHeightOverride ?? (screenSize.height * 0.72).clamp(240.0, 720.0);
-    final availableWidth =
-        (availableWidthOverride ?? (screenSize.width - 16)).clamp(120.0, 2400.0);
+    final availableWidth = (availableWidthOverride ?? (screenSize.width - 16))
+        .clamp(120.0, 2400.0);
 
     final double displayW;
     final double displayH;
@@ -837,8 +923,9 @@ class _PostDetailPageState extends State<PostDetailPage> {
     final viewOriginal =
         SettingsProvider.maybeOf(context)?.viewOriginalByDefault ?? false;
     final localPath = post.localPath;
-    final hasLocalFile =
-        localPath != null && localPath.isNotEmpty && File(localPath).existsSync();
+    final hasLocalFile = localPath != null &&
+        localPath.isNotEmpty &&
+        File(localPath).existsSync();
 
     if (post.isVideo) {
       final playableSource =
@@ -846,8 +933,9 @@ class _PostDetailPageState extends State<PostDetailPage> {
               ? localPath
               : post.preferredVideoUrl;
       final videoW = hasKnownDims ? displayW : availableWidth;
-      final videoH =
-          hasKnownDims ? displayH : (availableWidth * 9 / 16).clamp(180.0, maxPreviewHeight);
+      final videoH = hasKnownDims
+          ? displayH
+          : (availableWidth * 9 / 16).clamp(180.0, maxPreviewHeight);
       return Center(
         child: ClipRRect(
           borderRadius: BorderRadius.circular(12),
@@ -897,7 +985,6 @@ class _PostDetailPageState extends State<PostDetailPage> {
       );
     }
 
-    // 紧贴图片真实纵横比的圆角展示（不留灰边空框），兼顾轻盈投影与点击波纹
     Widget mediaFrame = Stack(
       fit: hasKnownDims ? StackFit.expand : StackFit.passthrough,
       children: [
@@ -932,28 +1019,13 @@ class _PostDetailPageState extends State<PostDetailPage> {
     return Center(
       child: Hero(
         tag: post.heroTag,
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(
-              color: cs.outlineVariant.withValues(alpha: 0.25),
-              width: 0.6,
-            ),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withValues(
-                  alpha: theme.brightness == Brightness.dark ? 0.28 : 0.08,
-                ),
-                blurRadius: 14,
-                offset: const Offset(0, 4),
-              ),
-            ],
-          ),
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(12),
-            child: mediaFrame,
-          ),
-        ),
+        child: MouseRegion(
+            cursor: SystemMouseCursors.zoomIn,
+            child: ClipRRect(
+              borderRadius:
+                  BorderRadius.circular(screenSize.width < 780 ? 12 : 5),
+              child: mediaFrame,
+            )),
       ),
     );
   }
@@ -982,9 +1054,7 @@ class _PostDetailPageState extends State<PostDetailPage> {
                 duration: const Duration(milliseconds: 160),
                 padding: const EdgeInsets.symmetric(vertical: 8),
                 decoration: BoxDecoration(
-                  color: upActive
-                      ? cs.primaryContainer
-                      : Colors.transparent,
+                  color: upActive ? cs.primaryContainer : Colors.transparent,
                   borderRadius: BorderRadius.circular(8),
                 ),
                 child: Row(
@@ -1005,9 +1075,7 @@ class _PostDetailPageState extends State<PostDetailPage> {
                       style: TextStyle(
                         fontSize: 12.5,
                         fontWeight: FontWeight.w600,
-                        color: upActive
-                            ? cs.onPrimaryContainer
-                            : cs.onSurface,
+                        color: upActive ? cs.onPrimaryContainer : cs.onSurface,
                       ),
                     ),
                   ],
@@ -1054,9 +1122,7 @@ class _PostDetailPageState extends State<PostDetailPage> {
                 duration: const Duration(milliseconds: 160),
                 padding: const EdgeInsets.symmetric(vertical: 8),
                 decoration: BoxDecoration(
-                  color: downActive
-                      ? cs.errorContainer
-                      : Colors.transparent,
+                  color: downActive ? cs.errorContainer : Colors.transparent,
                   borderRadius: BorderRadius.circular(8),
                 ),
                 child: Row(
@@ -1077,9 +1143,7 @@ class _PostDetailPageState extends State<PostDetailPage> {
                       style: TextStyle(
                         fontSize: 12.5,
                         fontWeight: FontWeight.w600,
-                        color: downActive
-                            ? cs.onErrorContainer
-                            : cs.onSurface,
+                        color: downActive ? cs.onErrorContainer : cs.onSurface,
                       ),
                     ),
                   ],
@@ -1105,7 +1169,8 @@ class _PostDetailPageState extends State<PostDetailPage> {
     final postIdStr = post.id > 0 ? '${post.id}' : '';
     BaseDownloadNotifier? downloadNotifier;
     try {
-      downloadNotifier = Provider.of<BaseDownloadNotifier>(context, listen: true);
+      downloadNotifier =
+          Provider.of<BaseDownloadNotifier>(context, listen: true);
     } on ProviderNotFoundException {
       downloadNotifier = null;
     }
@@ -1138,8 +1203,7 @@ class _PostDetailPageState extends State<PostDetailPage> {
             backgroundColor: active
                 ? cs.primaryContainer
                 : cs.surfaceContainerHighest.withValues(alpha: 0.65),
-            foregroundColor:
-                active ? cs.onPrimaryContainer : cs.onSurface,
+            foregroundColor: active ? cs.onPrimaryContainer : cs.onSurface,
             padding: const EdgeInsets.symmetric(vertical: 11),
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(10),
@@ -1160,7 +1224,9 @@ class _PostDetailPageState extends State<PostDetailPage> {
         Row(
           children: [
             buildBtn(
-              icon: isFav ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+              icon: isFav
+                  ? Icons.favorite_rounded
+                  : Icons.favorite_border_rounded,
               label: isFav ? '已收藏' : '收藏',
               active: isFav,
               onPressed: _isTogglingFavorite ? null : _handleToggleFavorite,
@@ -1197,20 +1263,21 @@ class _PostDetailPageState extends State<PostDetailPage> {
     final cs = theme.colorScheme;
 
     // 严格顺序：原作 -> 角色 -> 作者 -> 常规标签
-    final sections = <(String title, List<String> tags, Color chipBg, Color chipFg)>[
+    final sections =
+        <(String title, List<String> tags, Color chipBg, Color chipFg)>[
       if (post.copyrightTags.isNotEmpty)
         (
           '原作',
           post.copyrightTags,
-          cs.secondaryContainer.withValues(alpha: 0.7),
-          cs.onSecondaryContainer,
+          cs.surfaceContainerHigh,
+          cs.onSurface,
         ),
       if (post.characterTags.isNotEmpty)
         (
           '角色',
           post.characterTags,
-          cs.tertiaryContainer.withValues(alpha: 0.7),
-          cs.onTertiaryContainer,
+          cs.surfaceContainerHigh,
+          cs.onSurface,
         ),
       if (post.artistTags.isNotEmpty)
         (
@@ -1223,7 +1290,7 @@ class _PostDetailPageState extends State<PostDetailPage> {
         (
           '常规标签',
           [...post.generalTags, ...post.metaTags],
-          cs.surfaceContainerHighest.withValues(alpha: 0.7),
+          cs.surfaceContainerHigh,
           cs.onSurface,
         ),
     ];
@@ -1282,7 +1349,7 @@ class _PostDetailPageState extends State<PostDetailPage> {
                               : null),
                       label: Text(
                         tag.replaceAll('_', ' '),
-                        style: TextStyle(
+                        style: theme.textTheme.labelMedium?.copyWith(
                           fontSize: 12.5,
                           color: isBlocked ? cs.error : sections[i].$4,
                           decoration:
@@ -1400,12 +1467,15 @@ class _PostDetailPageState extends State<PostDetailPage> {
       );
     }
 
-    final adapterCaps =
-        context.read<SiteConfigProvider>().adapterFor(post.effectiveSiteId).capabilities;
+    final adapterCaps = context
+        .read<SiteConfigProvider>()
+        .adapterFor(post.effectiveSiteId)
+        .capabilities;
     final rawAuthorFallback = post.author.trim();
     final safeAuthorFallback = rawAuthorFallback.isNotEmpty &&
             rawAuthorFallback.toLowerCase() != 'unknown' &&
-            rawAuthorFallback.toLowerCase() != post.uploader.trim().toLowerCase()
+            rawAuthorFallback.toLowerCase() !=
+                post.uploader.trim().toLowerCase()
         ? rawAuthorFallback
         : '';
     final artistDisplay = post.artistTags.isNotEmpty
@@ -1487,7 +1557,8 @@ class _PostDetailPageState extends State<PostDetailPage> {
               row(
                 '作品来源',
                 srcUrl,
-                onTap: srcUrl.startsWith('http') ? () => _openUrl(srcUrl) : null,
+                onTap:
+                    srcUrl.startsWith('http') ? () => _openUrl(srcUrl) : null,
                 copyText: srcUrl,
               ),
           ],
@@ -1516,12 +1587,12 @@ class _PostDetailPageState extends State<PostDetailPage> {
             Expanded(
               child: Text(
                 () {
-                  final prefix = (currentPost.poolId != null &&
-                          currentPost.poolId! > 0)
-                      ? (currentPost.poolName.isNotEmpty
-                          ? currentPost.poolName
-                          : 'Pool #${currentPost.poolId}')
-                      : '#$rootId';
+                  final prefix =
+                      (currentPost.poolId != null && currentPost.poolId! > 0)
+                          ? (currentPost.poolName.isNotEmpty
+                              ? currentPost.poolName
+                              : 'Pool #${currentPost.poolId}')
+                          : '#$rootId';
                   return _groupPosts.length > 1
                       ? '$prefix · ${_groupPosts.length} 张'
                       : prefix;
@@ -1643,8 +1714,9 @@ class _PostDetailPageState extends State<PostDetailPage> {
         ? itemPost.thumbnailUrl
         : itemPost.sampleUrl;
     final localPath = itemPost.localPath;
-    final hasLocal =
-        localPath != null && localPath.isNotEmpty && File(localPath).existsSync();
+    final hasLocal = localPath != null &&
+        localPath.isNotEmpty &&
+        File(localPath).existsSync();
 
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final decodeWidth = (cardWidth * dpr).round().clamp(160, 640);
@@ -1669,9 +1741,7 @@ class _PostDetailPageState extends State<PostDetailPage> {
             fit: BoxFit.cover,
           );
 
-    final String? badgeLabel = isCurrent
-        ? '当前'
-        : (isRootParent ? '主图' : null);
+    final String? badgeLabel = isCurrent ? '当前' : (isRootParent ? '主图' : null);
 
     return SizedBox(
       width: cardWidth,

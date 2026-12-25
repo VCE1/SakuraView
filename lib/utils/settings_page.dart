@@ -134,7 +134,7 @@ class SettingsPage extends StatelessWidget {
                       ),
                       const SizedBox(height: 14),
                       Text(
-                        '首页底部悬浮栏',
+                        '手机底部导航栏',
                         style: TextStyle(
                           fontSize: 13.5,
                           fontWeight: FontWeight.w500,
@@ -370,9 +370,11 @@ class _SettingsCard extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     return Card(
       elevation: 0,
-      color: cs.surfaceContainerHighest.withValues(alpha: 0.35),
+      color: cs.surfaceContainer,
       margin: const EdgeInsets.only(top: 6, bottom: 14),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(8),
+          side: BorderSide(color: cs.outlineVariant)),
       clipBehavior: Clip.antiAlias,
       child: child,
     );

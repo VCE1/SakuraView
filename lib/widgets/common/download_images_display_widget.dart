@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 import 'package:vce1_sakuraview/core/utils/post_normalization.dart';
 import 'package:vce1_sakuraview/pages/post_detail_page.dart';
 import 'package:vce1_sakuraview/providers/base_download_notifier.dart';
+import 'package:vce1_sakuraview/providers/settings_provider.dart';
 import 'package:vce1_sakuraview/utils/download_settings_page.dart';
 import 'package:vce1_sakuraview/utils/settings_service.dart';
 import 'package:vce1_sakuraview/widgets/common/sakura_animated_image.dart';
@@ -86,7 +87,8 @@ class _DownloadedImagesDisplayState extends State<DownloadedImagesDisplay> {
       final settings = SettingsService();
       final rawPath = await settings.getDownloadPath();
       final targetPath = (rawPath == null || rawPath.isEmpty)
-          ? await settings.resolvePathForPreset(DownloadStoragePreset.publicPictures)
+          ? await settings
+              .resolvePathForPreset(DownloadStoragePreset.publicPictures)
           : rawPath;
       final dir = Directory(targetPath);
       if (!dir.existsSync()) {
@@ -140,9 +142,8 @@ class _DownloadedImagesDisplayState extends State<DownloadedImagesDisplay> {
     BaseDownloadNotifier notifier,
     List<DownloadedItem> allItems,
   ) async {
-    final targets = allItems
-        .where((it) => _selectedPaths.contains(it.filePath))
-        .toList();
+    final targets =
+        allItems.where((it) => _selectedPaths.contains(it.filePath)).toList();
     if (targets.isEmpty) return;
 
     final confirmed = await showDialog<bool>(
@@ -214,6 +215,15 @@ class _DownloadedImagesDisplayState extends State<DownloadedImagesDisplay> {
       );
     }).toList();
 
+    final compact = MediaQuery.sizeOf(context).width < 490;
+    void refreshLibrary() {
+      downloadNotifier.scanForDownloadedImages();
+      downloadNotifier.refreshTasks();
+    }
+
+    final canOpenFolder =
+        Platform.isWindows || Platform.isLinux || Platform.isMacOS;
+
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
@@ -230,8 +240,11 @@ class _DownloadedImagesDisplayState extends State<DownloadedImagesDisplay> {
             ),
             onPressed: _handleBack,
           ),
+          titleSpacing: compact ? 0 : 12,
           title: Text(
             _isSelecting ? '已选 ${_selectedPaths.length} 项' : '下载管理',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
             style: const TextStyle(fontWeight: FontWeight.w600),
           ),
           elevation: 0,
@@ -283,55 +296,84 @@ class _DownloadedImagesDisplayState extends State<DownloadedImagesDisplay> {
                     ),
                     onPressed: () => setState(() => _isGridView = !_isGridView),
                   ),
-                  IconButton(
-                    tooltip: '下载设置',
-                    icon: const Icon(Icons.tune_rounded),
-                    onPressed: _openDownloadSettings,
-                  ),
-                  if (Platform.isWindows || Platform.isLinux || Platform.isMacOS)
+                  if (compact)
+                    PopupMenuButton<String>(
+                      onSelected: (action) {
+                        switch (action) {
+                          case 'settings':
+                            _openDownloadSettings();
+                          case 'refresh':
+                            refreshLibrary();
+                          case 'folder':
+                            _openDownloadFolder();
+                        }
+                      },
+                      itemBuilder: (_) => [
+                        const PopupMenuItem(
+                            value: 'settings', child: Text('下载设置')),
+                        if (canOpenFolder)
+                          const PopupMenuItem(
+                              value: 'folder', child: Text('打开下载文件夹')),
+                        const PopupMenuItem(
+                            value: 'refresh', child: Text('刷新')),
+                      ],
+                    )
+                  else ...[
                     IconButton(
-                      tooltip: '打开下载文件夹',
-                      icon: const Icon(Icons.folder_open_rounded),
-                      onPressed: _openDownloadFolder,
-                    ),
-                  IconButton(
-                    tooltip: '刷新',
-                    icon: const Icon(Icons.refresh_rounded),
-                    onPressed: () {
-                      downloadNotifier.scanForDownloadedImages();
-                      downloadNotifier.refreshTasks();
-                    },
-                  ),
+                        tooltip: '下载设置',
+                        icon: const Icon(Icons.tune_rounded),
+                        onPressed: _openDownloadSettings),
+                    if (canOpenFolder)
+                      IconButton(
+                          tooltip: '打开下载文件夹',
+                          icon: const Icon(Icons.folder_open_rounded),
+                          onPressed: _openDownloadFolder),
+                    IconButton(
+                        tooltip: '刷新',
+                        icon: const Icon(Icons.refresh_rounded),
+                        onPressed: refreshLibrary),
+                  ],
                 ],
         ),
-        body: Column(
-          children: [
-            if (visibleQueueTasks.isNotEmpty)
-              _buildInlineQueueBanner(
-                theme,
-                downloadNotifier,
-                visibleQueueTasks,
-              ),
-            if (allItems.isNotEmpty)
-              _buildSearchAndFilters(theme, availableSites),
-            if (_searchQuery.isNotEmpty ||
-                _onlyGroups ||
-                _selectedSite.isNotEmpty)
-              _buildFilterStatusBar(
-                theme,
-                filteredItems.length,
-                allItems.length,
-              ),
-            Expanded(
-              child: _buildLibraryBody(
-                theme,
-                downloadNotifier,
-                allItems,
-                filteredItems,
-              ),
-            ),
-          ],
-        ),
+        body: LayoutBuilder(
+            builder: (_, constraints) => Column(
+                  children: [
+                    ConstrainedBox(
+                        constraints: BoxConstraints(
+                            maxHeight: constraints.maxHeight * .64),
+                        child: SingleChildScrollView(
+                            primary: false,
+                            child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (visibleQueueTasks.isNotEmpty)
+                                    _buildInlineQueueBanner(
+                                      theme,
+                                      downloadNotifier,
+                                      visibleQueueTasks,
+                                    ),
+                                  if (allItems.isNotEmpty)
+                                    _buildSearchAndFilters(
+                                        theme, availableSites),
+                                  if (_searchQuery.isNotEmpty ||
+                                      _onlyGroups ||
+                                      _selectedSite.isNotEmpty)
+                                    _buildFilterStatusBar(
+                                      theme,
+                                      filteredItems.length,
+                                      allItems.length,
+                                    ),
+                                ]))),
+                    Expanded(
+                      child: _buildLibraryBody(
+                        theme,
+                        downloadNotifier,
+                        allItems,
+                        filteredItems,
+                      ),
+                    ),
+                  ],
+                )),
       ),
     );
   }
@@ -459,7 +501,8 @@ class _DownloadedImagesDisplayState extends State<DownloadedImagesDisplay> {
   ) {
     final cs = theme.colorScheme;
     final previewUrl = (task.postData['preview_url'] ?? '').toString();
-    final siteId = (task.postData['site_id'] ?? task.postData['site'])?.toString();
+    final siteId =
+        (task.postData['site_id'] ?? task.postData['site'])?.toString();
     final speed = task.formattedSpeed;
     final statusLabel = switch (task.status) {
       AppDownloadStatus.running =>
@@ -531,7 +574,8 @@ class _DownloadedImagesDisplayState extends State<DownloadedImagesDisplay> {
                 task.filename,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                style: const TextStyle(
+                    fontSize: 12.5, fontWeight: FontWeight.w600),
               ),
               const SizedBox(height: 3),
               Text(
@@ -599,7 +643,8 @@ class _DownloadedImagesDisplayState extends State<DownloadedImagesDisplay> {
               FilterChip(
                 label: const Text('仅图组'),
                 selected: _onlyGroups,
-                onSelected: (selected) => setState(() => _onlyGroups = selected),
+                onSelected: (selected) =>
+                    setState(() => _onlyGroups = selected),
                 visualDensity: VisualDensity.compact,
               ),
             ],
@@ -707,7 +752,9 @@ class _DownloadedImagesDisplayState extends State<DownloadedImagesDisplay> {
     }
 
     final width = MediaQuery.sizeOf(context).width;
-    final cols = (width / 150).floor().clamp(2, 6);
+    final cols = (SettingsProvider.maybeOf(context)?.gridSizePreset ??
+            GridSizePreset.standard)
+        .calcColumns(width, isLandscape: width >= 700);
     final tileCacheWidth = computeGridTileCacheWidth(context, columns: cols);
 
     return RefreshIndicator(
@@ -834,7 +881,7 @@ class _DownloadedImagesDisplayState extends State<DownloadedImagesDisplay> {
                 });
                 return;
               }
-              _openPostDetail(item);
+              _openPostDetail(item, contextList);
             },
             onLongPress: () => _showItemActions(item, contextList),
             child: AspectRatio(
@@ -912,8 +959,7 @@ class _DownloadedImagesDisplayState extends State<DownloadedImagesDisplay> {
     final thumbCacheWidth = (72 * dpr).round().clamp(144, 320);
 
     final sizeLabel = _formatSize(item.fileSizeBytes);
-    final dateLabel =
-        '${item.creationDate.month}/${item.creationDate.day} '
+    final dateLabel = '${item.creationDate.month}/${item.creationDate.day} '
         '${item.creationDate.hour.toString().padLeft(2, '0')}:'
         '${item.creationDate.minute.toString().padLeft(2, '0')}';
 
@@ -924,7 +970,9 @@ class _DownloadedImagesDisplayState extends State<DownloadedImagesDisplay> {
     return Card(
       margin: const EdgeInsets.only(bottom: 8),
       elevation: 0,
-      color: isSelected ? cs.primaryContainer.withAlpha(80) : cs.surfaceContainerLow,
+      color: isSelected
+          ? cs.primaryContainer.withAlpha(80)
+          : cs.surfaceContainerLow,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(12),
         side: BorderSide(
@@ -945,7 +993,7 @@ class _DownloadedImagesDisplayState extends State<DownloadedImagesDisplay> {
             });
             return;
           }
-          _openPostDetail(item);
+          _openPostDetail(item, contextList);
         },
         onLongPress: () => _showItemActions(item, contextList),
         child: Padding(
@@ -973,7 +1021,8 @@ class _DownloadedImagesDisplayState extends State<DownloadedImagesDisplay> {
                   children: [
                     Row(
                       children: [
-                        if (item.siteName != null && item.siteName!.isNotEmpty) ...[
+                        if (item.siteName != null &&
+                            item.siteName!.isNotEmpty) ...[
                           Container(
                             padding: const EdgeInsets.symmetric(
                               horizontal: 6,
@@ -996,7 +1045,9 @@ class _DownloadedImagesDisplayState extends State<DownloadedImagesDisplay> {
                         ],
                         Expanded(
                           child: Text(
-                            item.id.isNotEmpty ? 'POST #${item.id}' : item.filename,
+                            item.id.isNotEmpty
+                                ? 'POST #${item.id}'
+                                : item.filename,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
@@ -1051,18 +1102,10 @@ class _DownloadedImagesDisplayState extends State<DownloadedImagesDisplay> {
     );
   }
 
-  void _openPostDetail(DownloadedItem item) {
+  void _openPostDetail(DownloadedItem item, List<DownloadedItem> contextList) {
     _searchFocusNode.unfocus();
-    final postData = item.toApiMap();
-    Navigator.push(
-      context,
-      SakuraPageRoute(
-        builder: (_) => PostDetailPage(
-          postData: postData,
-          siteName: item.siteName,
-        ),
-      ),
-    );
+    openPostSequence(context, contextList.map((p) => p.toApiMap()).toList(),
+        contextList.indexOf(item));
   }
 
   void _openFullscreenViewer(
@@ -1112,7 +1155,7 @@ class _DownloadedImagesDisplayState extends State<DownloadedImagesDisplay> {
                 title: const Text('作品详情'),
                 onTap: () {
                   Navigator.pop(ctx);
-                  _openPostDetail(item);
+                  _openPostDetail(item, contextList);
                 },
               ),
               ListTile(
@@ -1147,7 +1190,9 @@ class _DownloadedImagesDisplayState extends State<DownloadedImagesDisplay> {
                 ),
                 onTap: () {
                   Navigator.pop(ctx);
-                  context.read<BaseDownloadNotifier>().deleteDownloadedItem(item);
+                  context
+                      .read<BaseDownloadNotifier>()
+                      .deleteDownloadedItem(item);
                   ScaffoldMessenger.of(context).showSnackBar(
                     SnackBar(
                       content: Text('已删除：${item.filename}'),
@@ -1173,19 +1218,12 @@ class _DownloadedImagesDisplayState extends State<DownloadedImagesDisplay> {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(32),
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(24),
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Container(
-              padding: const EdgeInsets.all(18),
-              decoration: BoxDecoration(
-                color: cs.surfaceContainerHighest.withAlpha(150),
-                shape: BoxShape.circle,
-              ),
-              child: Icon(icon, size: 46, color: cs.onSurfaceVariant),
-            ),
+            Icon(icon, size: 36, color: cs.onSurfaceVariant),
             const SizedBox(height: 18),
             Text(
               title,

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -7,6 +8,10 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:vce1_sakuraview/core/sources/image_source_adapter.dart';
 import 'package:vce1_sakuraview/core/sources/source_models.dart';
+import 'package:vce1_sakuraview/core/theme/app_theme.dart';
+import 'package:vce1_sakuraview/core/utils/post_normalization.dart';
+import 'package:vce1_sakuraview/pages/windows_page.dart';
+import 'package:vce1_sakuraview/providers/settings_provider.dart';
 import 'package:vce1_sakuraview/models/post_hive_model.dart';
 import 'package:vce1_sakuraview/pages/android_page.dart';
 import 'package:vce1_sakuraview/pages/post_detail_page.dart';
@@ -122,15 +127,73 @@ void main() {
         });
         final sampleFile = File('${tempDir.path}/9001.png');
         sampleFile.writeAsBytesSync(const <int>[
-          0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
-          0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
-          0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-          0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
-          0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41,
-          0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
-          0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
-          0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
-          0x42, 0x60, 0x82,
+          0x89,
+          0x50,
+          0x4E,
+          0x47,
+          0x0D,
+          0x0A,
+          0x1A,
+          0x0A,
+          0x00,
+          0x00,
+          0x00,
+          0x0D,
+          0x49,
+          0x48,
+          0x44,
+          0x52,
+          0x00,
+          0x00,
+          0x00,
+          0x01,
+          0x00,
+          0x00,
+          0x00,
+          0x01,
+          0x08,
+          0x06,
+          0x00,
+          0x00,
+          0x00,
+          0x1F,
+          0x15,
+          0xC4,
+          0x89,
+          0x00,
+          0x00,
+          0x00,
+          0x0A,
+          0x49,
+          0x44,
+          0x41,
+          0x54,
+          0x78,
+          0x9C,
+          0x63,
+          0x00,
+          0x01,
+          0x00,
+          0x00,
+          0x05,
+          0x00,
+          0x01,
+          0x0D,
+          0x0A,
+          0x2D,
+          0xB4,
+          0x00,
+          0x00,
+          0x00,
+          0x00,
+          0x49,
+          0x45,
+          0x4E,
+          0x44,
+          0xAE,
+          0x42,
+          0x60,
+          0x82,
         ]);
 
         final postData = <String, dynamic>{
@@ -148,7 +211,8 @@ void main() {
           'character_tags': ['heroine_a'],
           'artist_tags': ['real_artist_x'],
           'general_tags': ['blue_sky'],
-          'source': 'https://i.pximg.net/img-original/img/2026/05/01/152004614_p0.jpg',
+          'source':
+              'https://i.pximg.net/img-original/img/2026/05/01/152004614_p0.jpg',
           'is_local_file': true,
           'local_file_path': sampleFile.path,
           'file_url': sampleFile.path,
@@ -386,7 +450,8 @@ void main() {
         );
 
         // Tapping a well-centered non-current sibling opens another PostDetailPage cleanly
-        final targetSibling = find.byKey(const ValueKey<String>('group_post_9003'));
+        final targetSibling =
+            find.byKey(const ValueKey<String>('group_post_9003'));
         await tester.ensureVisible(targetSibling);
         await tester.pumpAndSettle();
         await tester.tap(targetSibling);
@@ -468,7 +533,8 @@ void main() {
         expect(find.text('下载管理'), findsOneWidget);
         expect(find.byType(TabBar), findsNothing);
         expect(find.textContaining('进行中'), findsNothing);
-        expect(find.text('POST #101'), findsNothing); // grid uses crisp border/aspect cards without text clutter
+        expect(find.text('POST #101'),
+            findsNothing); // grid uses crisp border/aspect cards without text clutter
 
         // Search by group parentId shows only item 101
         await tester.enterText(find.byType(TextField), '100');
@@ -525,7 +591,8 @@ void main() {
     );
   });
 
-  group('Drawer Navigation Closure & Pagination Anti-Cascade Regression Tests', () {
+  group('Drawer Navigation Closure & Pagination Anti-Cascade Regression Tests',
+      () {
     testWidgets(
       'Every Drawer item opens cleanly without disposing root AndroidImageGridPage and returns without black screen',
       (tester) async {
@@ -598,13 +665,15 @@ void main() {
           await openDrawer();
           await tester.tap(find.text(entry.$1).last);
           await tester.pumpAndSettle();
-          expect(entry.$2, findsOneWidget, reason: '${entry.$1} failed to render');
+          expect(entry.$2, findsOneWidget,
+              reason: '${entry.$1} failed to render');
           await tester.tap(find.byTooltip('返回'));
           await tester.pumpAndSettle();
           expect(
             find.byType(AndroidImageGridPage),
             findsOneWidget,
-            reason: 'Root AndroidImageGridPage disposed after returning from ${entry.$1}',
+            reason:
+                'Root AndroidImageGridPage disposed after returning from ${entry.$1}',
           );
         }
       },
@@ -741,7 +810,9 @@ void main() {
     );
   });
 
-  group('JHenTai QuickSearch, Strict Multi-Hop Search Stack & Group Download Tests', () {
+  group(
+      'JHenTai QuickSearch, Strict Multi-Hop Search Stack & Group Download Tests',
+      () {
     testWidgets(
       'Home bar hides SakuraView name and opens QuickSearchDrawer only on right-half left swipe',
       (tester) async {
@@ -926,6 +997,300 @@ void main() {
       },
     );
   });
+
+  Future<void> showHome(WidgetTester tester, _FakeSiteConfigProvider site,
+      {bool desktop = true,
+      Size size = const Size(1240, 820),
+      double ratio = 1}) async {
+    tester.view.devicePixelRatio = ratio;
+    tester.view.physicalSize = size;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+      tester.view.resetViewInsets();
+    });
+    await tester.pumpWidget(MultiProvider(
+        providers: [
+          ChangeNotifierProvider<SiteConfigProvider>.value(value: site),
+          ChangeNotifierProvider(create: (_) => FavoritesNotifier()),
+          ChangeNotifierProvider(create: (_) => RecentTagsNotifier()),
+          ChangeNotifierProvider(create: (_) => SettingsProvider()),
+          ChangeNotifierProvider<BaseDownloadNotifier>(
+              create: (_) => _FakeDownloadNotifier()),
+        ],
+        child: MaterialApp(
+          theme: desktop ? AppTheme.darkTheme : AppTheme.lightTheme,
+          home: desktop
+              ? const WindowImageGridPage()
+              : const AndroidImageGridPage(),
+        )));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+  }
+
+  Future<void> ctrl(WidgetTester tester, LogicalKeyboardKey key) async {
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(key);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pumpAndSettle();
+  }
+
+  group('Adaptive gallery', () {
+    test(
+        'Default frame fits a scaled laptop display and stays bounded on large desktops',
+        () {
+      expect(WindowImageGridPage.initialSize(const Size(1280, 720)),
+          const Size(1232, 640));
+      expect(WindowImageGridPage.initialSize(const Size(3840, 2160)),
+          const Size(1240, 820));
+      expect(WindowImageGridPage.initialSize(const Size(640, 480)),
+          const Size(592, 420));
+    });
+    testWidgets(
+        'Desktop inline search survives tab changes and resize, then clears',
+        (tester) async {
+      final site = _FakeSiteConfigProvider();
+      await showHome(tester, site);
+      await ctrl(tester, LogicalKeyboardKey.keyF);
+      expect(
+          tester.widget<TextField>(find.byType(TextField)).focusNode!.hasFocus,
+          isTrue);
+      await tester.enterText(find.byType(TextField), 'landscape');
+      await tester.testTextInput.receiveAction(TextInputAction.search);
+      await tester.pumpAndSettle();
+      expect(find.byType(SearchResultsPage), findsNothing);
+      final cards = find.byType(SakuraPostCard);
+      expect(
+          tester.widget<SakuraPostCard>(cards.first).item['tags'], 'landscape');
+      final before = tester.getSize(cards.first).width;
+      await tester.tap(find.byTooltip('缩略图大小'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byWidgetPredicate((widget) =>
+          widget is CheckedPopupMenuItem &&
+          (widget.child as Text).data == '紧凑'));
+      await tester.pumpAndSettle();
+      expect(tester.getSize(cards.first).width, lessThan(before));
+      await ctrl(tester, LogicalKeyboardKey.digit3);
+      expect(find.text('我的收藏'), findsOneWidget);
+      await ctrl(tester, LogicalKeyboardKey.digit2);
+      for (final w in [780.0, 500.0, 360.0, 930.0, 1280.0]) {
+        tester.view.physicalSize = Size(w, 700);
+        await tester.pumpAndSettle();
+        expect(tester.widget<SakuraPostCard>(cards.first).item['tags'],
+            'landscape');
+      }
+      await tester.tap(find.byTooltip('清除搜索'));
+      await tester.pumpAndSettle();
+      expect(cards, findsNothing);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(
+          tester.widget<SakuraPostCard>(cards.first).item['tags'], 'test_tag');
+    });
+
+    testWidgets(
+        'Detail and full screen share the active image across keyboard navigation',
+        (tester) async {
+      await showHome(tester, _FakeSiteConfigProvider());
+      await tester.tap(find.byType(SakuraPostCard).first);
+      await tester.pumpAndSettle();
+      expect(find.text('POST #1'), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pumpAndSettle();
+      expect(find.text('POST #2'), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.space);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.byType(SakuraPhotoGalleryViewer), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      final viewer = find.byType(SakuraPhotoGalleryViewer);
+      expect(find.descendant(of: viewer, matching: find.text('3 / 40')),
+          findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(viewer, findsNothing);
+      expect(find.text('POST #3'), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(find.byType(SakuraPostCard), findsWidgets);
+      await ctrl(tester, LogicalKeyboardKey.keyF);
+      expect(
+          tester.widget<TextField>(find.byType(TextField)).focusNode!.hasFocus,
+          isTrue);
+    });
+
+    testWidgets(
+        'Phone keyboard, narrow landscape and tablet preserve search state',
+        (tester) async {
+      await showHome(tester, _FakeSiteConfigProvider(),
+          desktop: false, size: const Size(720, 1280), ratio: 1.5);
+      await tester.tap(find.text('搜索'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'sky');
+      await tester.tap(find.byTooltip('高级筛选'));
+      await tester.pumpAndSettle();
+      for (final (size, keyboard) in [
+        (const Size(480, 960), 390.0),
+        (const Size(960, 480), 240.0),
+        (const Size(960, 480), 324.0),
+        (const Size(1230, 1536), 0.0),
+      ]) {
+        tester.view.physicalSize = size;
+        tester.view.viewInsets = FakeViewPadding(bottom: keyboard);
+        await tester.pumpAndSettle();
+        expect(find.text('sky'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      }
+      expect(find.byType(NavigationRail), findsOneWidget);
+      await tester.tap(find.text('收藏'));
+      await tester.pumpAndSettle();
+      expect(find.text('我的收藏'), findsOneWidget);
+    });
+
+    testWidgets(
+        'Rating change supersedes in-flight cloud favorites and excludes mismatched posts',
+        (tester) async {
+      final site = _DelayedSite();
+      final favorites = FavoritesNotifier();
+      await tester.pump();
+      await site.setRatingFilter(RatingFilterMode.all);
+      final oldRequest = favorites.fetchCloudFavorites(site);
+      await site.setRatingFilter(RatingFilterMode.safe);
+      final newRequest = favorites.fetchCloudFavorites(site);
+      expect(site.pending, hasLength(2));
+      site.pending.last.complete([
+        ...await site.posts(7),
+        (await site.posts(8)).first..rating = 'explicit'
+      ]);
+      await newRequest;
+      site.pending.first.complete(await site.posts(2));
+      await oldRequest;
+      expect(favorites.cloudItems.map((p) => p['id']), [7]);
+      expect(favorites.isCloudLoading, isFalse);
+    });
+
+    testWidgets('Missing network shows a retry that reloads the same gallery',
+        (tester) async {
+      final site = _DelayedSite();
+      await showHome(tester, site);
+      site.pending.single.completeError(const SocketException('offline'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('暂时无法连接'), findsOneWidget);
+      await tester.tap(find.text('重试'));
+      await tester.pump();
+      expect(site.pending, hasLength(2));
+      site.pending.last.complete(await site.posts(5));
+      await tester.pumpAndSettle();
+      expect(find.byType(SakuraPostCard), findsOneWidget);
+      expect(find.text('重试'), findsNothing);
+    });
+
+    testWidgets('Grid position is retained across details and switching tabs',
+        (tester) async {
+      await showHome(tester, _FakeSiteConfigProvider());
+      final gallery = find.byType(CustomScrollView).first;
+      await tester.drag(gallery, const Offset(0, -480));
+      await tester.pumpAndSettle();
+      final scroll = tester.widget<CustomScrollView>(gallery).controller!;
+      final before = scroll.offset;
+      expect(before, greaterThan(100));
+      await tester.tap(find.byType(SakuraPostCard).hitTestable().first);
+      await tester.pumpAndSettle();
+      expect(find.byType(PostDetailPage), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      await ctrl(tester, LogicalKeyboardKey.digit3);
+      await ctrl(tester, LogicalKeyboardKey.digit1);
+      expect(scroll.offset, closeTo(before, .5));
+    });
+
+    testWidgets('Downloads remain usable with a narrow screen and keyboard',
+        (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(320, 640);
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+        tester.view.resetViewInsets();
+      });
+      final downloads = _FakeDownloadNotifier(items: [
+        DownloadedItem(
+            id: '1',
+            filePath: '/missing/1.png',
+            filename: '1.png',
+            creationDate: DateTime(2026, 6, 1),
+            siteName: 'yandere')
+      ]);
+      await tester.pumpWidget(wrapWithProviders(const DownloadedImagesDisplay(),
+          downloadNotifier: downloads));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'unmatched');
+      tester.view.viewInsets = const FakeViewPadding(bottom: 310);
+      await tester.pumpAndSettle();
+      expect(find.text('下载管理'), findsOneWidget);
+      tester.view.physicalSize = const Size(640, 320);
+      tester.view.viewInsets = const FakeViewPadding(bottom: 170);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('Switching sources rejects a late response', (tester) async {
+      final site = _DelayedSite();
+      await showHome(tester, site);
+      final calls = site.pending;
+      expect(calls, hasLength(1));
+      await site.setSourceById(site.enabledSources
+          .firstWhere((s) => s.id != site.currentSourceId)
+          .id);
+      await tester.pump();
+      expect(calls, hasLength(2));
+      calls.last.complete(await site.posts(42));
+      await tester.pumpAndSettle();
+      calls.first.complete(await site.posts(1));
+      await tester.pumpAndSettle();
+      expect(
+          tester
+              .widget<SakuraPostCard>(find.byType(SakuraPostCard).first)
+              .item['id'],
+          42);
+    });
+  });
+}
+
+class _DelayedAdapter extends _FakeOfflineSourceAdapter {
+  _DelayedAdapter(super.descriptor);
+  final pending = <Completer<List<PostHiveModel>>>[];
+  @override
+  Future<List<PostHiveModel>> fetchCloudFavorites(
+          {int page = 1,
+          int limit = 40,
+          bool safeMode = false,
+          RatingFilterMode? ratingFilter}) =>
+      searchPostsWithQuery(SourceSearchQuery(
+          page: page,
+          limit: limit,
+          safeMode: safeMode,
+          ratingFilter: ratingFilter));
+  @override
+  Future<List<PostHiveModel>> searchPostsWithQuery(SourceSearchQuery query) {
+    final request = Completer<List<PostHiveModel>>();
+    pending.add(request);
+    return request.future;
+  }
+}
+
+class _DelayedSite extends _FakeSiteConfigProvider {
+  late final _DelayedAdapter delayed = _DelayedAdapter(currentSource);
+  List<Completer<List<PostHiveModel>>> get pending => delayed.pending;
+  @override
+  ImageSourceAdapter get apiClient => delayed;
+  Future<List<PostHiveModel>> posts(int id) async {
+    final posts = await fakeAdapter
+        .searchPostsWithQuery(const SourceSearchQuery(tags: 'sky'));
+    return [posts.first..id = id];
+  }
 }
 
 class _FakeOfflineSourceAdapter extends ImageSourceAdapter {

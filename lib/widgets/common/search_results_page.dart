@@ -1,328 +1,264 @@
 import 'package:flutter/material.dart';
-import 'package:flutter_staggered_grid_view/flutter_staggered_grid_view.dart';
-import 'package:logging/logging.dart';
+import 'package:flutter/rendering.dart';
 import 'package:provider/provider.dart';
+import 'package:vce1_sakuraview/widgets/common/artwork_grid.dart';
 
 import 'package:vce1_sakuraview/core/sources/source_models.dart';
 import 'package:vce1_sakuraview/core/utils/post_normalization.dart';
-import 'package:vce1_sakuraview/pages/post_detail_page.dart';
+import 'package:vce1_sakuraview/pages/site_accounts_page.dart';
 import 'package:vce1_sakuraview/providers/recent_tags_notifier.dart';
-import 'package:vce1_sakuraview/providers/settings_provider.dart';
 import 'package:vce1_sakuraview/providers/site_config_provider.dart';
 import 'package:vce1_sakuraview/services/blacklist_service.dart';
-import 'package:vce1_sakuraview/utils/settings_service.dart';
 import 'package:vce1_sakuraview/widgets/common/rating_filter_pill.dart';
 import 'package:vce1_sakuraview/widgets/common/quick_search_drawer.dart';
 import 'package:vce1_sakuraview/widgets/common/sakura_drawer_swipe_region.dart';
 import 'package:vce1_sakuraview/widgets/common/sakura_page_route.dart';
-import 'package:vce1_sakuraview/widgets/common/sakura_post_card.dart';
 
-/// 可复用的分级检索结果网格组件（支持无限分页、图组合并、黑名单过滤、返回不破坏栈）。
+/// 首页与条件搜索共享请求生命周期。图源、分级或查询变动时立即作废旧请求。
 class SearchResultsView extends StatefulWidget {
   final String query;
   final String uploader;
   final String artist;
   final String? sort;
   final double bottomPadding;
+  final bool discover;
 
-  const SearchResultsView({
-    super.key,
-    required this.query,
-    this.uploader = '',
-    this.artist = '',
-    this.sort,
-    this.bottomPadding = 24,
-  });
+  const SearchResultsView(
+      {super.key,
+      required this.query,
+      this.uploader = '',
+      this.artist = '',
+      this.sort,
+      this.bottomPadding = 24})
+      : discover = false;
+
+  const SearchResultsView.discover({super.key})
+      : discover = true,
+        query = '',
+        artist = '',
+        uploader = '',
+        sort = null,
+        bottomPadding = 24;
 
   @override
-  State<SearchResultsView> createState() => _SearchResultsViewState();
+  State<SearchResultsView> createState() => SearchResultsViewState();
 }
 
-class _SearchResultsViewState extends State<SearchResultsView> {
-  final ScrollController _scrollController = ScrollController();
-  final Logger _logger = Logger('SearchResultsView');
-  final List<Map<String, dynamic>> _results = [];
-
-  bool _isLoading = false;
-  bool _hasSearched = false;
-  bool _hasMore = true;
-  int _currentPage = 1;
-  String? _errorText;
-  String? _lastSourceId;
-  RatingFilterMode? _lastRatingFilter;
-
-  static const int _perPage = 40;
+class SearchResultsViewState extends State<SearchResultsView> {
+  final _scroll = ScrollController();
+  final _blacklist = BlacklistService.instance;
+  List<Map<String, dynamic>> _items = [];
+  (String, RatingFilterMode)? _source;
+  int _generation = 0;
+  int _page = 1;
+  bool _busy = false;
+  bool _more = true;
+  String? _error;
 
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _search(clear: true);
-    });
+    _blacklist.addListener(_filter);
+    _scroll.addListener(_paginate);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final site = Provider.of<SiteConfigProvider>(context);
+    final scope = (site.currentSourceId, site.ratingFilter);
+    if (scope != _source) {
+      _source = scope;
+      _reset();
+    }
   }
 
   @override
   void didUpdateWidget(SearchResultsView oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.query != widget.query ||
-        oldWidget.uploader != widget.uploader ||
-        oldWidget.artist != widget.artist ||
-        oldWidget.sort != widget.sort) {
-      _search(clear: true);
+    if (widget.query != oldWidget.query ||
+        widget.artist != oldWidget.artist ||
+        widget.uploader != oldWidget.uploader ||
+        widget.sort != oldWidget.sort) {
+      _reset();
     }
   }
 
   @override
   void dispose() {
-    _scrollController.dispose();
+    _blacklist.removeListener(_filter);
+    _scroll.dispose();
     super.dispose();
   }
 
-  Future<void> _search({bool clear = false}) async {
-    final query = widget.query.trim();
-    final uploader = widget.uploader.trim();
-    final artist = widget.artist.trim();
-    if (query.isEmpty && uploader.isEmpty && artist.isEmpty) return;
-
-    if (clear) {
-      setState(() {
-        _results.clear();
-        _currentPage = 1;
-        _hasMore = true;
-        _errorText = null;
-      });
+  void _filter() {
+    if (_items.any(_blacklist.isPostBlocked)) {
+      setState(() =>
+          _items = _items.where((p) => !_blacklist.isPostBlocked(p)).toList());
     }
-    if (_isLoading || !_hasMore || !mounted) return;
+  }
 
-    setState(() {
-      _isLoading = true;
-      _errorText = null;
+  void _reset() {
+    final revision = ++_generation;
+    _items = [];
+    _error = null;
+    _page = 1;
+    _more = true;
+    _busy = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || revision != _generation) return;
+      _busy = false;
+      _load();
     });
+  }
 
+  void scrollToStart() {
+    if (_scroll.hasClients) {
+      _scroll.animateTo(0,
+          duration: const Duration(milliseconds: 230), curve: Curves.easeOut);
+    }
+  }
+
+  void _paginate() {
+    if (!_scroll.hasClients || _busy || !_more || _error != null) return;
+    final pos = _scroll.position;
+    if (pos.pixels > 80 &&
+        pos.extentAfter < 600 &&
+        pos.userScrollDirection == ScrollDirection.reverse) {
+      _load();
+    }
+  }
+
+  Future<void> reload() => _load(refresh: true);
+
+  Future<void> _load({bool refresh = false}) async {
+    if (_busy || (!refresh && !_more)) return;
+    final revision = ++_generation;
+    final site = context.read<SiteConfigProvider>();
+    final sourceId = site.currentSourceId;
+    final rating = site.ratingFilter;
+    final page = refresh ? 1 : _page;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
     try {
-      final siteConfig = Provider.of<SiteConfigProvider>(context, listen: false);
-      _lastSourceId = siteConfig.currentSourceId;
-      _lastRatingFilter = siteConfig.ratingFilter;
-      final apiClient = siteConfig.apiClient;
-      final caps = siteConfig.currentSource.capabilities;
-
-      final fetchedPosts = await apiClient.searchPostsWithQuery(
-        SourceSearchQuery(
-          tags: query,
-          uploader: caps.supportsUploaderFilter && uploader.isNotEmpty
-              ? uploader
-              : null,
-          artist: caps.supportsArtistFilter && artist.isNotEmpty ? artist : null,
-          page: _currentPage,
-          limit: _perPage,
-          sort: caps.supportsSort ? widget.sort : null,
-          safeMode: siteConfig.safeMode,
-          ratingFilter: siteConfig.ratingFilter,
-        ),
-      );
-
-      if (!mounted) return;
-      final blacklist = BlacklistService.instance;
-      final ratingFilter = siteConfig.ratingFilter;
-      final incomingMaps = fetchedPosts
-          .map((p) => p.toApiMap(siteName: siteConfig.currentSourceId))
-          .where((item) =>
-              !blacklist.isPostBlocked(item) && ratingFilter.matchesPost(item))
+      final caps = site.currentSource.capabilities;
+      final posts = await site.apiClient.searchPostsWithQuery(SourceSearchQuery(
+        tags: widget.query.trim(),
+        artist: caps.supportsArtistFilter && widget.artist.trim().isNotEmpty
+            ? widget.artist.trim()
+            : null,
+        uploader:
+            caps.supportsUploaderFilter && widget.uploader.trim().isNotEmpty
+                ? widget.uploader.trim()
+                : null,
+        sort: caps.supportsSort ? widget.sort : null,
+        page: page,
+        limit: 40,
+        safeMode: rating.isSafe,
+        ratingFilter: rating,
+      ));
+      if (!mounted || _generation != revision) return;
+      final incoming = posts
+          .map((p) => p.toApiMap(siteName: sourceId))
+          .where((p) => rating.matchesPost(p) && !_blacklist.isPostBlocked(p))
           .toList();
-      final previousCount = _results.length;
       final merged =
-          PostGroupHelper.mergeAndDeduplicate(_results, incomingMaps);
-
+          PostGroupHelper.mergeAndDeduplicate(refresh ? [] : _items, incoming);
+      if (refresh && _scroll.hasClients) _scroll.jumpTo(0);
       setState(() {
-        if (fetchedPosts.isEmpty) {
-          _hasMore = false;
-        } else {
-          _hasMore = true;
-          _results
-            ..clear()
-            ..addAll(merged);
-          _currentPage++;
-        }
-        _isLoading = false;
-        _hasSearched = true;
+        _items = merged;
+        _busy = false;
+        _more = posts.isNotEmpty;
+        _page = page + 1;
       });
-
-      if (fetchedPosts.isNotEmpty && merged.length > previousCount) {
-        final media = MediaQuery.of(context);
-        final isLandscape =
-            media.orientation == Orientation.landscape || media.size.width >= 640;
-        final gridPreset =
-            SettingsProvider.maybeOf(context, listen: false)?.gridSizePreset ??
-                GridSizePreset.standard;
-        final columns = gridPreset.calcColumns(
-          media.size.width,
-          isLandscape: isLandscape,
-        );
-        final tileCacheWidth = computeGridTileCacheWidth(
-          context,
-          columns: columns,
-        );
-        final newlyAdded = merged.sublist(previousCount);
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) {
-            prefetchPostThumbnails(
-              context,
-              newlyAdded,
-              cacheWidth: tileCacheWidth,
-            );
-          }
-        });
-      }
     } catch (e) {
-      _logger.severe('Search error: $e');
-      if (!mounted) return;
-      final msg = e.toString().replaceFirst('ApiException: ', '');
+      if (!mounted || revision != _generation) return;
+      final auth = RegExp('401|403|Cloudflare|API Key', caseSensitive: false)
+          .hasMatch(e.toString());
       setState(() {
-        _isLoading = false;
-        _hasSearched = true;
-        if (_results.isEmpty) {
-          _errorText = msg;
-        }
+        _busy = false;
+        _error = auth
+            ? '${site.currentSource.name} 需要验证访问权限'
+            : '暂时无法连接 ${site.currentSource.name}';
       });
-      if (_results.isNotEmpty) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('加载更多失败：$msg')),
-        );
+      if (_items.isNotEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(refresh ? '刷新失败，已保留原有内容' : '下一页加载失败'),
+          action: SnackBarAction(
+              label: '重试',
+              onPressed: () {
+                if (mounted && _generation == revision) _load(refresh: refresh);
+              }),
+        ));
       }
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final siteConfig = context.watch<SiteConfigProvider>();
-    if (_lastSourceId != null &&
-        (_lastSourceId != siteConfig.currentSourceId ||
-            _lastRatingFilter != siteConfig.ratingFilter)) {
-      _lastSourceId = siteConfig.currentSourceId;
-      _lastRatingFilter = siteConfig.ratingFilter;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _search(clear: true);
-      });
-    }
-
-    if (_isLoading && _results.isEmpty) {
-      return const Center(
-        child: SizedBox(
-          width: 28,
-          height: 28,
-          child: CircularProgressIndicator(strokeWidth: 2.2),
-        ),
-      );
-    }
-
-    if (_errorText != null && _results.isEmpty) {
+    if (_items.isEmpty) {
+      if (_busy) {
+        return const Center(child: CircularProgressIndicator(strokeWidth: 2));
+      }
+      final auth = _error?.contains('验证') ?? false;
+      final cs = Theme.of(context).colorScheme;
       return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(Icons.cloud_off_rounded, size: 52, color: Colors.grey[400]),
-              const SizedBox(height: 12),
-              Text(
-                _errorText!,
-                textAlign: TextAlign.center,
-                style: TextStyle(color: Colors.grey[500], fontSize: 13.5),
-              ),
-              const SizedBox(height: 16),
-              FilledButton.icon(
-                onPressed: () => _search(clear: true),
-                icon: const Icon(Icons.refresh_rounded, size: 18),
-                label: const Text('重试'),
-              ),
-            ],
-          ),
-        ),
-      );
+          child: SingleChildScrollView(
+              padding: const EdgeInsets.all(20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                      _error == null
+                          ? Icons.search_off
+                          : Icons.cloud_off_outlined,
+                      color: cs.onSurfaceVariant,
+                      size: 32),
+                  const SizedBox(height: 12),
+                  Text(
+                      _error ??
+                          (_more
+                              ? '本页作品已被筛选'
+                              : widget.discover
+                                  ? '暂时没有可显示的作品'
+                                  : '没有找到匹配的作品'),
+                      textAlign: TextAlign.center,
+                      style: Theme.of(context).textTheme.titleMedium),
+                  const SizedBox(height: 6),
+                  Text(
+                      _error == null
+                          ? '可以试试其他标签、分级或图源'
+                          : auth
+                              ? '请检查当前图源的账号设置'
+                              : '请检查网络或切换图源',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: cs.onSurfaceVariant)),
+                  const SizedBox(height: 16),
+                  Wrap(spacing: 12, alignment: WrapAlignment.center, children: [
+                    OutlinedButton(
+                        onPressed: _more ? _load : reload,
+                        child: Text(_more && _error == null ? '查看下一页' : '重试')),
+                    if (auth)
+                      FilledButton(
+                          onPressed: () => Navigator.of(context).push(
+                              SakuraPageRoute(
+                                  builder: (_) => const SiteAccountsPage())),
+                          child: const Text('站点账号')),
+                  ]),
+                ],
+              )));
     }
-
-    if (_hasSearched && _results.isEmpty) {
-      return Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(Icons.search_off_rounded, size: 48, color: Colors.grey[400]),
-            const SizedBox(height: 12),
-            Text(
-              '未找到匹配的图像作品',
-              style: TextStyle(color: Colors.grey[500], fontSize: 15),
-            ),
-          ],
-        ),
-      );
-    }
-
-    final media = MediaQuery.of(context);
-    final width = media.size.width;
-    final isLandscape =
-        media.orientation == Orientation.landscape || width >= 640;
-    final gridPreset =
-        SettingsProvider.maybeOf(context)?.gridSizePreset ??
-            GridSizePreset.standard;
-    final columns = gridPreset.calcColumns(width, isLandscape: isLandscape);
-    final tileCacheWidth = computeGridTileCacheWidth(
-      context,
-      columns: columns,
-    );
-
-    return NotificationListener<ScrollUpdateNotification>(
-      onNotification: (notification) {
-        if (_scrollController.hasClients &&
-            _scrollController.position.pixels > 160 &&
-            _scrollController.position.maxScrollExtent > 0 &&
-            _scrollController.position.pixels >=
-                _scrollController.position.maxScrollExtent - 800 &&
-            _hasMore &&
-            !_isLoading) {
-          _search();
-        }
-        return false;
-      },
-      child: RefreshIndicator(
-        onRefresh: () => _search(clear: true),
-        child: MasonryGridView.count(
-          controller: _scrollController,
-          padding: EdgeInsets.fromLTRB(8, 8, 8, widget.bottomPadding),
-          crossAxisCount: columns,
-          mainAxisSpacing: 8,
-          crossAxisSpacing: 8,
-          itemCount: _results.length,
-          itemBuilder: (context, index) {
-            if (_hasMore &&
-                !_isLoading &&
-                index >= _results.length - 6 &&
-                _scrollController.hasClients &&
-                _scrollController.position.pixels > 160) {
-              WidgetsBinding.instance.addPostFrameCallback((_) {
-                if (mounted) _search();
-              });
-            }
-
-            final item = _results[index];
-            return SakuraPostCard(
-              item: item,
-              cacheWidth: tileCacheWidth,
-              onTap: () {
-                FocusManager.instance.primaryFocus?.unfocus();
-                Navigator.push(
-                  context,
-                  SakuraPageRoute(
-                    builder: (_) => PostDetailPage(
-                      postData: item,
-                      siteName:
-                          (item['site_id'] ?? item['site'])?.toString(),
-                    ),
-                  ),
-                );
-              },
-            );
-          },
-        ),
+    return RefreshIndicator(
+      onRefresh: reload,
+      child: ArtworkGrid(
+        controller: _scroll,
+        items: _items,
+        bottomPadding: widget.bottomPadding,
+        loading: _busy,
+        onMore: _more ? _load : null,
+        failed: _error != null,
       ),
     );
   }

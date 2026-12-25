@@ -4,7 +4,8 @@ import 'package:vce1_sakuraview/core/utils/post_normalization.dart';
 import 'package:vce1_sakuraview/pages/post_detail_page.dart';
 import 'package:vce1_sakuraview/services/history_service.dart';
 import 'package:vce1_sakuraview/widgets/common/sakura_animated_image.dart';
-import 'package:vce1_sakuraview/widgets/common/sakura_page_route.dart';
+import 'package:vce1_sakuraview/providers/settings_provider.dart';
+import 'package:vce1_sakuraview/utils/settings_service.dart';
 
 /// Browsing History Page
 /// Displays recently viewed posts in a clean responsive grid.
@@ -71,19 +72,14 @@ class _HistoryPageState extends State<HistoryPage> {
     );
   }
 
-  int _calcColumns(BuildContext context) {
-    final width = MediaQuery.of(context).size.width;
-    if (width >= 1200) return 6;
-    if (width >= 900) return 4;
-    if (width >= 600) return 3;
-    return 2;
-  }
-
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
-    final cols = _calcColumns(context);
+    final width = MediaQuery.sizeOf(context).width;
+    final cols = (SettingsProvider.maybeOf(context)?.gridSizePreset ??
+            GridSizePreset.standard)
+        .calcColumns(width, isLandscape: width >= 700);
 
     return Scaffold(
       appBar: AppBar(
@@ -156,26 +152,23 @@ class _HistoryPageState extends State<HistoryPage> {
                           : ratingObj.englishLabel.toUpperCase();
 
                       return InkWell(
-                        borderRadius: BorderRadius.circular(14),
+                        borderRadius: BorderRadius.circular(6),
                         onTap: () {
-                          Navigator.push(
-                            context,
-                            SakuraPageRoute(
-                              builder: (_) => PostDetailPage(
-                                postData: item,
-                                siteName: site.isNotEmpty ? site : null,
-                              ),
-                            ),
-                          ).then((_) => _loadHistory());
+                          openPostSequence(context, _historyItems, index)
+                              .then((_) {
+                            if (mounted) _loadHistory();
+                          });
                         },
                         child: ClipRRect(
-                          borderRadius: BorderRadius.circular(14),
+                          borderRadius: BorderRadius.circular(6),
                           child: Container(
                             decoration: BoxDecoration(
-                              color: cs.surfaceContainerHighest.withValues(alpha: 0.5),
-                              borderRadius: BorderRadius.circular(14),
+                              color: cs.surfaceContainerHighest
+                                  .withValues(alpha: 0.5),
+                              borderRadius: BorderRadius.circular(6),
                               border: Border.all(
-                                color: cs.outlineVariant.withValues(alpha: 0.35),
+                                color:
+                                    cs.outlineVariant.withValues(alpha: 0.35),
                               ),
                             ),
                             child: Column(
@@ -187,7 +180,8 @@ class _HistoryPageState extends State<HistoryPage> {
                                     fit: StackFit.expand,
                                     children: [
                                       Hero(
-                                        tag: 'post_hero_${item['site'] ?? 'post'}_${item['id'] ?? index}',
+                                        tag:
+                                            'post_hero_${item['site'] ?? 'post'}_${item['id'] ?? index}',
                                         child: SakuraAnimatedImage(
                                           imageUrl: previewUrl,
                                           siteId: site.isNotEmpty ? site : null,
@@ -205,7 +199,8 @@ class _HistoryPageState extends State<HistoryPage> {
                                             ),
                                             decoration: BoxDecoration(
                                               color: Colors.black54,
-                                              borderRadius: BorderRadius.circular(6),
+                                              borderRadius:
+                                                  BorderRadius.circular(6),
                                             ),
                                             child: Text(
                                               ratingLabel,
@@ -221,7 +216,8 @@ class _HistoryPageState extends State<HistoryPage> {
                                         top: 4,
                                         right: 4,
                                         child: InkWell(
-                                          borderRadius: BorderRadius.circular(16),
+                                          borderRadius:
+                                              BorderRadius.circular(16),
                                           onTap: () => _deleteItem(idStr),
                                           child: Container(
                                             padding: const EdgeInsets.all(4),
@@ -241,7 +237,8 @@ class _HistoryPageState extends State<HistoryPage> {
                                   ),
                                 ),
                                 Padding(
-                                  padding: const EdgeInsets.fromLTRB(8, 6, 8, 8),
+                                  padding:
+                                      const EdgeInsets.fromLTRB(8, 6, 8, 8),
                                   child: Row(
                                     children: [
                                       if (site.isNotEmpty)

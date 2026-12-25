@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:vce1_sakuraview/core/sources/adapters/danbooru_source_adapter.dart';
 import 'package:vce1_sakuraview/core/sources/image_source_adapter.dart';
+import 'package:vce1_sakuraview/core/utils/post_normalization.dart';
 import 'package:vce1_sakuraview/providers/site_config_provider.dart';
 import 'package:vce1_sakuraview/utils/favorites.dart';
 
@@ -10,6 +11,11 @@ class FavoritesNotifier extends ChangeNotifier {
 
   final List<Map<String, dynamic>> _cloudItems = [];
   String _cloudSiteId = '';
+  RatingFilterMode? _cloudRating;
+  int _cloudRevision = 0;
+
+  bool matchesCloud(SiteConfigProvider site) =>
+      site.currentSourceId == _cloudSiteId && site.ratingFilter == _cloudRating;
   bool _isCloudLoading = false;
   String? _cloudError;
   int _cloudPage = 1;
@@ -84,7 +90,8 @@ class FavoritesNotifier extends ChangeNotifier {
     ImageSourceAdapter? adapter,
   }) async {
     final nowFav = await _toggleLocalFavorite(postData, siteName: siteName);
-    if (adapter == null || !adapter.descriptor.capabilities.supportsCloudFavorites) {
+    if (adapter == null ||
+        !adapter.descriptor.capabilities.supportsCloudFavorites) {
       return (isFavorite: nowFav, cloudSynced: false, cloudMessage: null);
     }
 
@@ -107,9 +114,8 @@ class FavoritesNotifier extends ChangeNotifier {
           : await adapter.removeCloudFavorite(postId);
       if (ok &&
           (_cloudSiteId.isEmpty || _cloudSiteId == adapter.descriptor.id)) {
-        if (nowFav) {
-          final exists =
-              _cloudItems.any((e) => e['id']?.toString() == postId);
+        if (nowFav && (_cloudRating?.matchesPost(postData) ?? true)) {
+          final exists = _cloudItems.any((e) => e['id']?.toString() == postId);
           if (!exists) {
             final copy = Map<String, dynamic>.from(postData);
             copy['site'] = adapter.descriptor.id;
@@ -141,20 +147,18 @@ class FavoritesNotifier extends ChangeNotifier {
     bool clear = false,
   }) async {
     final siteId = siteProvider.currentSourceId;
-    final siteChanged = _cloudSiteId.isNotEmpty && _cloudSiteId != siteId;
-    if (clear || siteChanged) {
+    final rating = siteProvider.ratingFilter;
+    if (clear || !matchesCloud(siteProvider)) {
       _cloudItems.clear();
       _cloudSiteId = siteId;
+      _cloudRating = rating;
       _cloudPage = 1;
       _hasMoreCloud = true;
-      _cloudError = null;
-      notifyListeners();
+    } else if (_isCloudLoading || !_hasMoreCloud) {
+      return;
     }
-    if (_cloudSiteId.isEmpty) {
-      _cloudSiteId = siteId;
-    }
-    if (_isCloudLoading || !_hasMoreCloud) return;
-
+    final revision = ++_cloudRevision;
+    bool current() => revision == _cloudRevision && matchesCloud(siteProvider);
     _isCloudLoading = true;
     _cloudError = null;
     notifyListeners();
@@ -165,6 +169,10 @@ class FavoritesNotifier extends ChangeNotifier {
         final creds = siteProvider.credentialsForSource(siteId);
         if (creds.username.trim().isEmpty || creds.username.contains('@')) {
           final profile = await adapter.resolveAuthenticatedProfile();
+          if (!current() ||
+              creds != siteProvider.credentialsForSource(siteId)) {
+            return;
+          }
           if (profile != null && profile.name.isNotEmpty) {
             await siteProvider.updateCredentialsById(
               siteId,
@@ -175,12 +183,17 @@ class FavoritesNotifier extends ChangeNotifier {
         }
       }
 
+      if (!current()) return;
+      final account = siteProvider.credentialsForSource(siteId);
       final posts = await siteProvider.apiClient.fetchCloudFavorites(
         page: _cloudPage,
         limit: 40,
-        safeMode: siteProvider.config.safeMode,
-        ratingFilter: siteProvider.ratingFilter,
+        safeMode: rating.isSafe,
+        ratingFilter: rating,
       );
+      if (!current() || account != siteProvider.credentialsForSource(siteId)) {
+        return;
+      }
       if (posts.isEmpty) {
         _hasMoreCloud = false;
       } else {
@@ -193,7 +206,7 @@ class FavoritesNotifier extends ChangeNotifier {
           final map = p.toApiMap(siteName: siteId);
           map['site'] = siteId;
           map['site_id'] = siteId;
-          _cloudItems.add(map);
+          if (rating.matchesPost(map)) _cloudItems.add(map);
         }
         _cloudPage++;
         if (posts.length < 40) {
@@ -201,17 +214,20 @@ class FavoritesNotifier extends ChangeNotifier {
         }
       }
     } catch (e) {
-      _cloudError = e.toString().replaceFirst('ApiException: ', '');
-      _hasMoreCloud = false;
+      if (current()) {
+        _cloudError = e.toString().replaceFirst('ApiException: ', '');
+      }
     } finally {
-      _isCloudLoading = false;
-      notifyListeners();
+      if (revision == _cloudRevision) {
+        _isCloudLoading = false;
+        notifyListeners();
+      }
     }
   }
 
   Future<int> syncCloudToLocal() async {
     int added = 0;
-    for (final item in _cloudItems) {
+    for (final item in _cloudItems.toList(growable: false)) {
       final id = (item['id']?.toString() ?? item['file_url']) as String?;
       if (id != null && !_favoriteIdentifiers.contains(id)) {
         await FavoritesManager.addFavorite(item);
